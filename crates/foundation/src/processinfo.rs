@@ -261,15 +261,7 @@ unsafe extern "C" fn globally_unique_string(_receiver: Id, _sel: Sel) -> Id {
 
 /// `-hostName`, which is the machine's name and not the process's.
 unsafe extern "C" fn host_name(_receiver: Id, _sel: Sel) -> Id {
-    let mut buffer = [0u8; 256];
-    // SAFETY: a buffer described by its own length; the result is NUL-terminated
-    // by `gethostname` on success.
-    let name = match unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } {
-        0 => String::from_utf8_lossy(&buffer[..buffer.iter().position(|b| *b == 0).unwrap_or(0)])
-            .into_owned(),
-        _ => String::new(),
-    };
-    autoreleased(&name)
+    autoreleased(&darwin::sysctl::hostname())
 }
 
 fn autoreleased(text: &str) -> Id {

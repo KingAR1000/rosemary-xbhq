@@ -1336,7 +1336,46 @@ pub mod clipboard {
         unsafe { set(text.as_ptr()) }
     }
 
+    /// `ROSEMARY_CLIPBOARD`: `on-paste` shows the program what other programs
+    /// copied only while the user is pasting.
+    pub const CLIPBOARD: &str = "ROSEMARY_CLIPBOARD";
+
+    /// How long after the paste shortcut the clipboard may be read: enough for
+    /// a program that is busy drawing when the key arrives.
+    const PASTE_LASTS: std::time::Duration = std::time::Duration::from_secs(2);
+
+    static PASTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    fn only_on_paste() -> bool {
+        static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ONLY.get_or_init(|| std::env::var(CLIPBOARD).is_ok_and(|v| v.trim() == "on-paste"))
+    }
+
+    /// Whether this key press is the paste shortcut, on either convention.
+    fn is_paste(key: u32, modifiers: u16) -> bool {
+        use crate::keycodes::keymod;
+        key == u32::from(b'v') && modifiers & (keymod::CTRL | keymod::GUI) != 0
+    }
+
+    /// A key went down: the paste shortcut opens the clipboard for a moment.
+    pub(crate) fn key_pressed(key: u32, modifiers: u16) {
+        if only_on_paste() && is_paste(key, modifiers) {
+            *PASTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        }
+    }
+
+    fn readable() -> bool {
+        !only_on_paste()
+            || PASTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < PASTE_LASTS)
+    }
+
     pub fn text() -> Option<Vec<u8>> {
+        if !readable() {
+            return None;
+        }
         if let Some(text) = crate::desktop::clipboard() {
             return text;
         }
@@ -1361,6 +1400,9 @@ pub mod clipboard {
     /// Whether SDL currently has a text payload. This distinguishes an empty
     /// desktop clipboard from an unavailable video/clipboard backend.
     pub fn has_text() -> Option<bool> {
+        if !readable() {
+            return Some(false);
+        }
         if let Some(has) = crate::desktop::has_clipboard_text() {
             return Some(has);
         }
@@ -1369,6 +1411,21 @@ pub mod clipboard {
         let has =
             unsafe { entry::<unsafe extern "C" fn() -> bool>(handle, "SDL_HasClipboardText")? };
         Some(unsafe { has() })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::is_paste;
+        use crate::keycodes::keymod;
+
+        #[test]
+        fn only_the_paste_shortcut_pastes() {
+            assert!(is_paste(u32::from(b'v'), keymod::LCTRL));
+            assert!(is_paste(u32::from(b'v'), keymod::RGUI | keymod::NUM));
+            assert!(!is_paste(u32::from(b'v'), keymod::NONE));
+            assert!(!is_paste(u32::from(b'v'), keymod::LSHIFT));
+            assert!(!is_paste(u32::from(b'c'), keymod::LCTRL));
+        }
     }
 }
 
@@ -2527,6 +2584,9 @@ pub mod video {
                 event_type::KEY_DOWN | event_type::KEY_UP => {
                     let e: KeyboardEvent = decode(&raw);
                     trace_key_lag(&e);
+                    if e.down {
+                        super::clipboard::key_pressed(e.key, e.modifiers);
+                    }
                     Event::Key {
                         window: e.window,
                         scancode: e.scancode,
@@ -6492,8 +6552,55 @@ pub mod audio {
         callback: AudioStreamCallback,
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
+        if !microphone_allowed() {
+            return None;
+        }
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        let stream = unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }?;
+        recordings().push(Recording {
+            stream: stream as usize,
+            running: false,
+        });
+        Some(stream)
+    }
+
+    /// `ROSEMARY_MICROPHONE`: `0` tells the program there is no microphone.
+    pub const MICROPHONE: &str = "ROSEMARY_MICROPHONE";
+
+    /// Whether the program may record at all.
+    pub fn microphone_allowed() -> bool {
+        static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALLOWED.get_or_init(|| !std::env::var(MICROPHONE).is_ok_and(|v| v.trim() == "0"))
+    }
+
+    struct Recording {
+        stream: usize,
+        running: bool,
+    }
+
+    fn recordings() -> std::sync::MutexGuard<'static, Vec<Recording>> {
+        static RECORDINGS: std::sync::Mutex<Vec<Recording>> = std::sync::Mutex::new(Vec::new());
+        RECORDINGS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Say when the program starts and stops listening, for a launcher to pass
+    /// on to the user.
+    fn note_recording(stream: AudioStream, change: impl FnOnce(&mut Vec<Recording>, usize)) {
+        let mut recordings = recordings();
+        let Some(index) = recordings
+            .iter()
+            .position(|recording| recording.stream == stream as usize)
+        else {
+            return;
+        };
+        let was_on = recordings.iter().any(|recording| recording.running);
+        change(&mut recordings, index);
+        let is_on = recordings.iter().any(|recording| recording.running);
+        match (was_on, is_on) {
+            (false, true) => eprintln!("rosemary: microphone: on"),
+            (true, false) => eprintln!("rosemary: microphone: off"),
+            _ => {}
+        }
     }
 
     /// # Safety
@@ -6542,7 +6649,7 @@ pub mod audio {
     /// Whether the host has anything to record from. The default recording
     /// device opens whichever one that is, so only whether there is one matters.
     pub fn has_recording_device() -> bool {
-        if !init_audio() {
+        if !microphone_allowed() || !init_audio() {
             return false;
         }
         let Some(api) = api() else {
@@ -6581,7 +6688,11 @@ pub mod audio {
         let Some(f) = api().and_then(|a| a.SDL_ResumeAudioStreamDevice) else {
             return false;
         };
-        unsafe { f(stream) }
+        let resumed = unsafe { f(stream) };
+        if resumed {
+            note_recording(stream, |recordings, index| recordings[index].running = true);
+        }
+        resumed
     }
 
     /// # Safety
@@ -6591,7 +6702,13 @@ pub mod audio {
         let Some(f) = api().and_then(|a| a.SDL_PauseAudioStreamDevice) else {
             return false;
         };
-        unsafe { f(stream) }
+        let paused = unsafe { f(stream) };
+        if paused {
+            note_recording(stream, |recordings, index| {
+                recordings[index].running = false
+            });
+        }
+        paused
     }
 
     /// # Safety
@@ -6600,6 +6717,9 @@ pub mod audio {
     pub unsafe fn destroy(stream: AudioStream) {
         if let Some(f) = api().and_then(|a| a.SDL_DestroyAudioStream) {
             unsafe { f(stream) };
+            note_recording(stream, |recordings, index| {
+                recordings.remove(index);
+            });
         }
     }
 

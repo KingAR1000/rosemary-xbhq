@@ -10,6 +10,7 @@ objc.workspace = true
 corefoundation.workspace = true
 foundation.workspace = true
 darwin.workspace = true
+sdl3.workspace = true
 
 [lints]
 workspace = true

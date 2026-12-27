@@ -546,13 +546,42 @@ fn ipv4_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| build_agent(ureq::config::IpFamily::Ipv4Only))
 }
 
+/// The host's resolver, without the addresses [`darwin::net::local`] refuses.
+#[derive(Debug, Default)]
+struct ReachableAddresses(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for ReachableAddresses {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let found = self.0.resolve(uri, config, timeout)?;
+        let mut reachable = self.empty();
+        for address in found.iter() {
+            if !darwin::net::local::refuses(*address) {
+                reachable.push(*address);
+            }
+        }
+        match reachable.is_empty() {
+            true => Err(ureq::Error::Io(std::io::ErrorKind::HostUnreachable.into())),
+            false => Ok(reachable),
+        }
+    }
+}
+
 fn build_agent(ip_family: ureq::config::IpFamily) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .user_agent(concat!("rosemary/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .ip_family(ip_family)
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        ReachableAddresses::default(),
+    )
 }
 
 /// Whether a connection over IPv6 has already failed to find a route.

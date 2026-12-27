@@ -123,7 +123,7 @@ unsafe fn with_address(
     fd: i32,
     address: *const c_void,
     len: u32,
-    call: unsafe extern "C" fn(i32, *const libc::sockaddr, libc::socklen_t) -> i32,
+    call: unsafe fn(i32, &HostAddr) -> i32,
 ) -> i32 {
     let host = match unsafe { addr::to_host(address, len) } {
         Ok(host) => host,
@@ -133,7 +133,32 @@ unsafe fn with_address(
         }
     };
     // SAFETY: an address this function owns, with the length it was built with.
-    unsafe { call(fd, host.as_ptr(), host.len()) }
+    unsafe { call(fd, &host) }
+}
+
+/// The host's `bind`.
+///
+/// # Safety
+///
+/// None beyond the descriptor being the caller's to use.
+#[cfg(not(target_os = "macos"))]
+unsafe fn bind_host(fd: i32, address: &HostAddr) -> i32 {
+    // SAFETY: an address the caller owns, with the length it was built with.
+    unsafe { libc::bind(fd, address.as_ptr(), address.len()) }
+}
+
+/// The host's `connect`, for an address the program may talk to.
+///
+/// # Safety
+///
+/// As [`bind_host`].
+unsafe fn connect_host(fd: i32, address: &HostAddr) -> i32 {
+    if let Err(errno) = super::local::check(address) {
+        crate::errno::set(errno);
+        return -1;
+    }
+    // SAFETY: an address the caller owns, with the length it was built with.
+    unsafe { libc::connect(fd, address.as_ptr(), address.len()) }
 }
 
 /// `int bind(int, const struct sockaddr *, socklen_t)`
@@ -166,7 +191,7 @@ unsafe extern "C" fn bind(fd: i32, address: *const c_void, len: u32) -> i32 {
 /// As [`bind`].
 pub unsafe extern "C" fn connect(fd: i32, address: *const c_void, len: u32) -> i32 {
     // SAFETY: the caller's guarantee, passed along.
-    unsafe { with_address(fd, address, len, libc::connect) }
+    unsafe { with_address(fd, address, len, connect_host) }
 }
 
 /// The shape `accept`, `getsockname` and `getpeername` share: an address out.
@@ -405,7 +430,9 @@ unsafe extern "C" fn sendto(
         let sent = unsafe { libc::sendto(fd, buf, len, host_flags, core::ptr::null(), 0) };
         return half_close_if_asked(fd, flags, sent, len);
     }
-    let host = match unsafe { addr::to_host(address, addrlen) } {
+    let host = match unsafe { addr::to_host(address, addrlen) }
+        .and_then(|host| super::local::check(&host).map(|()| host))
+    {
         Ok(host) => host,
         Err(errno) => {
             crate::errno::set(errno);
@@ -526,6 +553,9 @@ unsafe fn msghdr_to_host(
         true => None,
         false => Some(unsafe { addr::to_host(g.name, g.namelen) }?),
     };
+    if let Some(name) = name {
+        super::local::check(name)?;
+    }
     // SAFETY: zeroed is a valid `struct msghdr` - no name, no iovec, no
     // control - and every field that matters is written below.
     let mut host: libc::msghdr = unsafe { core::mem::zeroed() };
@@ -987,6 +1017,10 @@ unsafe extern "C" fn connectx(
                 return -1;
             }
         };
+        if let Some(Err(errno)) = dst.as_ref().map(super::local::check) {
+            crate::errno::set(errno);
+            return -1;
+        }
         let endpoints = libc::sa_endpoints_t {
             sae_srcif: ends.srcif,
             sae_srcaddr: src.as_ref().map_or(core::ptr::null(), HostAddr::as_ptr),
@@ -1008,13 +1042,13 @@ unsafe extern "C" fn connectx(
         }
         if !ends.srcaddr.is_null() {
             // SAFETY: the caller's source address, at the length they gave.
-            let rc = unsafe { with_address(fd, ends.srcaddr, ends.srcaddrlen, libc::bind) };
+            let rc = unsafe { with_address(fd, ends.srcaddr, ends.srcaddrlen, bind_host) };
             if rc < 0 {
                 return rc;
             }
         }
         // SAFETY: the caller's destination address, at the length they gave.
-        let rc = unsafe { with_address(fd, ends.dstaddr, ends.dstaddrlen, libc::connect) };
+        let rc = unsafe { with_address(fd, ends.dstaddr, ends.dstaddrlen, connect_host) };
         if rc < 0 {
             return rc;
         }

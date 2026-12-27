@@ -396,6 +396,7 @@ dependencies = [
  "darwin",
  "foundation",
  "objc",
+ "sdl3",
 ]
 
 [[package]]

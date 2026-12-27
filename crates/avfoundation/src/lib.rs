@@ -61,7 +61,8 @@ const MEDIA_TYPE_AUDIO: &[u8] = b"soun";
 ///
 /// Audio is granted: recording goes through the HAL's input device, and the
 /// host decides there whether this process may use a microphone, as its own
-/// privacy prompt or sound server permissions say. Anything else is denied,
+/// privacy prompt or sound server permissions say, unless the user turned the
+/// microphone off for this program. Anything else is denied,
 /// since there is no camera backend and a grant would send a caller to open
 /// a session that cannot run.
 fn authorized(media_type: Id) -> bool {
@@ -69,7 +70,7 @@ fn authorized(media_type: Id) -> bool {
     let Some(media_type) = (unsafe { corefoundation::string::as_string(media_type as _) }) else {
         return false;
     };
-    media_type.utf8() == MEDIA_TYPE_AUDIO
+    media_type.utf8() == MEDIA_TYPE_AUDIO && sdl3::audio::microphone_allowed()
 }
 
 fn authorization_status(media_type: Id) -> isize {

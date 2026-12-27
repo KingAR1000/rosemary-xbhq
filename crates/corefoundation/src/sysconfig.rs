@@ -427,23 +427,16 @@ pub unsafe extern "C" fn SCDynamicStoreCopyComputerName(
 ) -> CFTypeRef {
     /// `kCFStringEncodingUTF8`.
     const UTF8: u32 = 0x0800_0100;
-    let mut buffer = [0u8; 256];
-    // SAFETY: a buffer described by its own length, one byte kept for the NUL.
-    if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } != 0 {
-        return std::ptr::null();
-    }
-    let end = buffer
-        .iter()
-        .position(|b| *b == 0 || *b == b'.')
-        .unwrap_or(0);
-    if end == 0 {
+    let name = darwin::sysctl::hostname();
+    let name = name.split('.').next().unwrap_or_default();
+    if name.is_empty() {
         return std::ptr::null();
     }
     if !encoding.is_null() {
         // SAFETY: writable, per the caller.
         unsafe { encoding.write(UTF8) };
     }
-    crate::string::from_bytes(&buffer[..end], false)
+    crate::string::from_bytes(name.as_bytes(), false)
 }
 
 /// `CFStringRef SCDynamicStoreCopyConsoleUser(SCDynamicStoreRef, uid_t *, gid_t *)`

@@ -801,7 +801,21 @@ fn env_or(key: &str, fallback: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| fallback.to_string())
 }
 
-fn hostname() -> String {
+/// `ROSEMARY_HOST_NAME`: the name the program is told this machine has.
+pub const HOST_NAME: &str = "ROSEMARY_HOST_NAME";
+
+/// The machine's name, as every way of asking for it answers.
+pub fn hostname() -> String {
+    static TOLD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let told = TOLD.get_or_init(|| {
+        std::env::var(HOST_NAME)
+            .ok()
+            .filter(|name| !name.is_empty())
+    });
+    told.clone().unwrap_or_else(own_hostname)
+}
+
+fn own_hostname() -> String {
     // `c_char` rather than `i8`: it is unsigned on aarch64 Linux and signed on x86-64
     // and on macOS, so spelling the sign is a portability bug on one host or another.
     let mut buf = [0 as libc::c_char; 256];
