@@ -234,6 +234,32 @@ unsafe extern "C" fn uname(out: *mut Utsname) -> i32 {
     0
 }
 
+/// `int gethostname(char *, size_t)`: `kern.hostname`, cut to fit.
+///
+/// Answered here rather than by the host, so that it agrees with every other
+/// way of asking; see [`crate::sysctl::HOST_NAME`].
+///
+/// # Safety
+///
+/// `name` is `len` writable bytes.
+unsafe extern "C" fn gethostname(name: *mut u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if name.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    let host = crate::sysctl::hostname();
+    let kept = host.len().min(len - 1);
+    // SAFETY: `kept` bytes and the terminator fit in the caller's `len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(host.as_ptr(), name, kept);
+        name.add(kept).write(0);
+    }
+    0
+}
+
 /// One `sysctl` string, or the empty string if nothing answers.
 ///
 /// Goes through the exported `sysctl` rather than around it, so a guest that reads a
@@ -839,6 +865,7 @@ pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) 
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "uname" => uname,
+        "gethostname" => gethostname,
         "compat_mode" => compat_mode,
         "sysconf" => sysconf,
         "confstr" => confstr,
@@ -869,6 +896,24 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gethostname_agrees_with_kern_hostname_and_stays_inside_its_buffer() {
+        assert_eq!(
+            crate::symbol("_gethostname"),
+            Some(gethostname as *const () as u64)
+        );
+        let host = crate::sysctl::hostname();
+        let mut whole = [0xffu8; 256];
+        // SAFETY: 256 writable bytes.
+        assert_eq!(unsafe { gethostname(whole.as_mut_ptr(), whole.len()) }, 0);
+        assert_eq!(&whole[..host.len()], host.as_bytes());
+        assert_eq!(whole[host.len()], 0);
+        let mut short = [0xffu8; 3];
+        // SAFETY: two of the three writable bytes.
+        assert_eq!(unsafe { gethostname(short.as_mut_ptr(), 2) }, 0);
+        assert_eq!(short, [host.as_bytes()[0], 0, 0xff]);
+    }
 
     #[test]
     fn libsystem_answers_dyld_get_image_versions() {

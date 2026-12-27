@@ -249,6 +249,10 @@ pub const NAMES: &[(&str, &str)] = &[
     // `struct utsname`'s fields are 256 bytes on Darwin and 65 under glibc, so the
     // buffer the guest passes is not the size the host would fill.
     ("uname", "struct utsname has different field widths"),
+    (
+        "gethostname",
+        "the name the program is told is not always the host's",
+    ),
     // Two extra arguments on Darwin, and a flat namespace where this host has a
     // partitioned one. `crate::xattr` answers all four.
     ("getxattr", XATTR),
