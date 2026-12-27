@@ -815,15 +815,34 @@ fn hostname() -> String {
         .into_owned()
 }
 
-pub(crate) fn ncpu() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+/// `ROSEMARY_GUEST_CPUS`: the most processors the program is told of.
+///
+/// A program that starts a thread per processor spends more time waking them
+/// than they save once there are more than its work can fill. Unlike an
+/// affinity mask, this leaves every processor to the threads it does start.
+pub const GUEST_CPUS: &str = "ROSEMARY_GUEST_CPUS";
+
+/// `cpus`, or as many of them as [`GUEST_CPUS`] allows.
+pub(crate) fn told_of(cpus: i64) -> i64 {
+    static MOST: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| most_cpus(std::env::var(GUEST_CPUS).ok().as_deref()));
+    most.map_or(cpus, |most| cpus.min(most))
+}
+
+fn most_cpus(value: Option<&str>) -> Option<i64> {
+    value?.trim().parse().ok().filter(|most| *most > 0)
+}
+
+/// The processors the program may run on.
+pub fn ncpu() -> u32 {
+    told_of(std::thread::available_parallelism().map_or(1, |n| n.get() as i64)) as u32
 }
 
 /// Every processor the machine has, online or not.
 pub(crate) fn configured_cpus() -> u32 {
     // SAFETY: `sysconf` reads a count and touches no memory of ours.
     let configured = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
-    u32::try_from(configured).unwrap_or(0).max(ncpu())
+    (told_of(configured).max(0) as u32).max(ncpu())
 }
 
 /// Cores, as opposed to SMT threads. A host that cannot tell the two apart
@@ -1763,6 +1782,15 @@ mod tests {
             Some(1u32.to_ne_bytes().to_vec())
         );
         set_guest_arch(GuestArch::X86_64);
+    }
+
+    #[test]
+    fn only_a_positive_number_of_cpus_is_a_limit() {
+        assert_eq!(most_cpus(Some("6")), Some(6));
+        assert_eq!(most_cpus(Some(" 6 ")), Some(6));
+        for ignored in [None, Some(""), Some("0"), Some("-1"), Some("all")] {
+            assert_eq!(most_cpus(ignored), None);
+        }
     }
 
     #[test]

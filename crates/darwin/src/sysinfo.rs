@@ -432,7 +432,7 @@ fn host_confname(name: i32) -> Option<i32> {
 /// every entry above is a question about the machine this is actually running
 /// on: the page size has to be the real one or a mapping is the wrong size, and
 /// the processor count has to be the real one or a thread pool is the wrong
-/// shape.
+/// shape, unless [`crate::sysctl::GUEST_CPUS`] asks for that shape.
 unsafe extern "C" fn sysconf(name: i32) -> libc::c_long {
     let Some(host) = host_confname(name) else {
         crate::errno::set(libc::EINVAL);
@@ -440,7 +440,11 @@ unsafe extern "C" fn sysconf(name: i32) -> libc::c_long {
     };
     // SAFETY: a name this host publishes; `sysconf` takes no pointer and reads a
     // static system parameter.
-    unsafe { libc::sysconf(host) }
+    let value = unsafe { libc::sysconf(host) };
+    match host {
+        libc::_SC_NPROCESSORS_CONF | libc::_SC_NPROCESSORS_ONLN => crate::sysctl::told_of(value),
+        _ => value,
+    }
 }
 
 /// `int compat_mode(const char *command, const char *mode)`.
