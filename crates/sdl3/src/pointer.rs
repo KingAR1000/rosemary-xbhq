@@ -28,6 +28,40 @@ struct Pin {
     at: (f32, f32),
 }
 
+/// A warp SDL has not seen the motion of yet.
+///
+/// Its mouse state stays where it was until the compositor's report of the
+/// move is dispatched. A guest that warps and freezes its cursor in one go -
+/// Roblox's shift lock, on the release of the button that turned the camera -
+/// would otherwise freeze it where it was before the warp.
+#[derive(Clone, Copy)]
+struct Unreported {
+    from: (f32, f32),
+    to: (f32, f32),
+}
+
+static UNREPORTED: Mutex<Option<Unreported>> = Mutex::new(None);
+
+/// [`video::mouse_state`], with a warp SDL has still to hear of counted.
+pub fn mouse_state() -> Option<(f32, f32, u32)> {
+    let (x, y, buttons) = video::mouse_state()?;
+    let mut unreported = UNREPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y) = settled((x, y), &mut unreported);
+    Some((x, y, buttons))
+}
+
+/// Where the pointer is, given where SDL says: an unreported warp's target
+/// until SDL's answer moves off the point it had before the warp.
+fn settled(reported: (f32, f32), unreported: &mut Option<Unreported>) -> (f32, f32) {
+    match *unreported {
+        Some(warp) if warp.from == reported => warp.to,
+        _ => {
+            *unreported = None;
+            reported
+        }
+    }
+}
+
 /// Put the host pointer at `(x, y)` in `window`'s coordinates.
 ///
 /// `Some` with where the pointer was, surface-local, when a warp was made;
@@ -35,6 +69,14 @@ struct Pin {
 /// already there, or either it or the point is off the window, where no
 /// compositor will put a pointer.
 pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
+    let reported = video::mouse_state().map(|(x, y, _)| (x, y));
+    let from = warp_unrecorded(window, x, y)?;
+    *UNREPORTED.lock().unwrap_or_else(|e| e.into_inner()) =
+        reported.map(|from| Unreported { from, to: (x, y) });
+    Some(from)
+}
+
+fn warp_unrecorded(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
     let (_, surface) = video::wayland_surface(window)?;
     if !inside(window, (x, y)) {
         return None;
@@ -166,4 +208,36 @@ fn inside(window: Window, (x, y): (f32, f32)) -> bool {
 /// Within half a pixel: window and surface coordinates meet through floats.
 fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLICKED: (f32, f32) = (265.0, 181.0);
+    const CENTRE: (f32, f32) = (400.0, 239.0);
+
+    #[test]
+    fn a_warp_counts_before_its_motion_is_reported() {
+        let mut unreported = Some(Unreported {
+            from: CLICKED,
+            to: CENTRE,
+        });
+        assert_eq!(settled(CLICKED, &mut unreported), CENTRE);
+        assert_eq!(settled(CLICKED, &mut unreported), CENTRE, "asking ended it");
+    }
+
+    #[test]
+    fn reported_motion_takes_over_from_a_warp() {
+        let mut unreported = Some(Unreported {
+            from: CLICKED,
+            to: CENTRE,
+        });
+        assert_eq!(settled((403.0, 240.0), &mut unreported), (403.0, 240.0));
+        assert_eq!(
+            settled(CLICKED, &mut unreported),
+            CLICKED,
+            "a pointer back where it was is not a pending warp"
+        );
+    }
 }

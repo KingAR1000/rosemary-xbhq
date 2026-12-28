@@ -523,12 +523,13 @@ fn placed_origin(sdl: sdl3::Window) -> Option<(i32, i32)> {
 ///
 /// Measured from the window the pointer is in rather than asked of SDL, whose
 /// global answer on Wayland adds its own placeholder origin instead of the one
-/// [`global_position`] reports.
+/// [`global_position`] reports, and which leaves out a warp it has yet to be
+/// told about.
 pub(crate) fn desktop_mouse_state() -> Option<(f32, f32, u32)> {
     if !sdl3::video::is_wayland() {
         return sdl3::video::global_mouse_state();
     }
-    let (x, y, buttons) = sdl3::video::mouse_state()?;
+    let (x, y, buttons) = sdl3::pointer::mouse_state()?;
     let origin = crate::event::pointer_window()
         .and_then(global_position)
         .unwrap_or((0, 0));
