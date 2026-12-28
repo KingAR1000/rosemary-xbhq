@@ -25,6 +25,7 @@ pub mod cmd {
     pub const F_THAW_FS: i32 = 54;
     pub const F_GLOBAL_NOCACHE: i32 = 55;
     pub const F_DUPFD_CLOEXEC: i32 = 67;
+    pub const F_BARRIERFSYNC: i32 = 85;
 }
 
 pub fn takes_third_argument(cmd: i32) -> bool {
@@ -37,6 +38,7 @@ pub fn takes_third_argument(cmd: i32) -> bool {
             | cmd::F_GETFL
             | cmd::F_GETOWN
             | cmd::F_FULLFSYNC
+            | cmd::F_BARRIERFSYNC
             | cmd::F_FREEZE_FS
             | cmd::F_THAW_FS
     )
@@ -359,6 +361,10 @@ pub mod entry {
             // SAFETY: `F_PREALLOCATE` defines its third argument as `fstore_t *`.
             return unsafe { preallocate(fd, arg as *mut Fstore) };
         }
+        if matches!(command, cmd::F_FULLFSYNC | cmd::F_BARRIERFSYNC) {
+            // SAFETY: `fsync` takes the descriptor alone and refuses a bad one.
+            return unsafe { libc::fsync(fd) };
+        }
         let Some(host_command) = to_host(command) else {
             crate::errno::set(libc::EINVAL);
             return -1;
@@ -606,6 +612,24 @@ mod tests {
             assert_eq!(to_host(cmd::F_FULLFSYNC), None, "Linux spells this fsync");
             assert_eq!(to_host(cmd::F_NOCACHE), None);
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_full_sync_saves_files_and_folders() {
+        use std::os::fd::AsRawFd;
+
+        let folder = std::env::temp_dir();
+        let path = folder.join(format!("rosemary-full-sync-{}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create");
+        let folder = std::fs::File::open(&folder).expect("open");
+        for descriptor in [file.as_raw_fd(), folder.as_raw_fd()] {
+            for command in [cmd::F_FULLFSYNC, cmd::F_BARRIERFSYNC] {
+                assert_eq!(unsafe { entry::fcntl(descriptor, command, 0) }, 0);
+            }
+        }
+        assert_eq!(unsafe { entry::fcntl(-1, cmd::F_FULLFSYNC, 0) }, -1);
+        std::fs::remove_file(&path).expect("remove");
     }
 
     /// The lock family is translated rather than forwarded, and the structure is
