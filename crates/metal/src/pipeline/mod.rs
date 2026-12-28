@@ -159,6 +159,9 @@ pub(super) fn destroy_variants(gpu: &Gpu, variants: impl IntoIterator<Item = vk:
 
 pub(crate) fn descriptor_type(binding: &ResourceBinding) -> Option<vk::DescriptorType> {
     match binding.kind {
+        ResourceKind::Buffer if binding.uniform_size.is_some() => {
+            Some(vk::DescriptorType::UNIFORM_BUFFER)
+        }
         ResourceKind::Buffer => Some(vk::DescriptorType::STORAGE_BUFFER),
         ResourceKind::Texture => Some(match (binding.texel_buffer, binding.sampled) {
             (true, true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -636,6 +639,7 @@ mod tests {
             texel_buffer: false,
             inline_sampler: None,
             argument_offset: None,
+            uniform_size: None,
         }
     }
 

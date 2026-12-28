@@ -1,3 +1,5 @@
+mod deadzone;
+
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -498,11 +500,19 @@ fn read_source(controller: *mut Controller, source: Source) -> f32 {
     unsafe {
         match source {
             Source::Axis(axis, invert) => {
-                let raw = sdl3::gamepad_axis(gamepad, axis);
-                let value = if raw < 0 {
-                    raw as f32 / 32768.0
-                } else {
-                    raw as f32 / 32767.0
+                let position = |axis| {
+                    let raw = sdl3::gamepad_axis(gamepad, axis);
+                    if raw < 0 {
+                        raw as f32 / 32768.0
+                    } else {
+                        raw as f32 / 32767.0
+                    }
+                };
+                let value = match axis {
+                    sdl3::gamepad_axis::LEFT_X | sdl3::gamepad_axis::RIGHT_X => {
+                        deadzone::apply((position(axis), position(axis + 1))).0
+                    }
+                    _ => deadzone::apply((position(axis - 1), position(axis))).1,
                 };
                 if invert { -value } else { value }
             }

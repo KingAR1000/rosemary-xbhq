@@ -9,10 +9,12 @@ mod device;
 mod encoder;
 mod event;
 mod exports;
+mod frame_pace;
 mod gpu;
 mod hash;
 mod heap;
 mod library;
+mod memory_release;
 #[cfg(target_os = "macos")]
 mod native;
 mod object;

@@ -404,6 +404,46 @@ impl Encoder {
         Some((id, offset))
     }
 
+    /// The buffer, offset and range a uniform descriptor for `size` bytes of
+    /// `bound` takes. `None` where there is none: nothing is left past the
+    /// offset, or the offset is one only a storage buffer may start at and the
+    /// bytes cannot be copied to a better one.
+    ///
+    /// FIXME (ACCURACY): such a copy is made while encoding, and Metal lets a
+    /// program write the buffer until the commit.
+    fn uniform_range(
+        &mut self,
+        bound: &BufferBinding,
+        size: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let range = bound.end.checked_sub(bound.offset)?.min(size);
+        if range == 0 {
+            return None;
+        }
+        let command = self.command();
+        let alignment = command.gpu.limits.min_uniform_buffer_offset_alignment;
+        if bound.offset.is_multiple_of(alignment.max(1)) {
+            return Some((bound.buffer, bound.offset, range));
+        }
+        if bound.object.is_null() {
+            return None;
+        }
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let guest = unsafe { object::body_ref::<Buffer>(bound.object) };
+        if guest.inner.contents.is_null() || guest.inner.private {
+            return None;
+        }
+        // SAFETY: `offset + range` is within the buffer's mapped length.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                guest.inner.contents.add(bound.offset as usize),
+                range as usize,
+            )
+        };
+        let (buffer, offset) = command.upload(bytes)?;
+        Some((buffer, offset, range))
+    }
+
     /// Gather each binding of a `stale` set into the descriptor writes that
     /// set wants, and report which sets the pipeline actually uses.
     ///
@@ -488,6 +528,21 @@ impl Encoder {
                     use vk::Handle;
                     if bound.buffer == vk::Buffer::null() {
                         (bound.buffer.as_raw(), 0, vk::WHOLE_SIZE)
+                    } else if let Some(size) = binding.uniform_size {
+                        match self.uniform_range(&bound, u64::from(size)) {
+                            Some((buffer, offset, range)) => (buffer.as_raw(), offset, range),
+                            None => {
+                                unbound(
+                                    binding,
+                                    "is bound where a uniform buffer cannot start",
+                                    null_descriptors,
+                                );
+                                if !null_descriptors {
+                                    continue;
+                                }
+                                (0, 0, vk::WHOLE_SIZE)
+                            }
+                        }
                     } else if dynamic && bound.uploaded {
                         // The chunk from its start, moved to the copy by the
                         // dynamic offset: the descriptor is then the same for
@@ -675,6 +730,7 @@ impl Encoder {
                             texel_views.push(vk::BufferView::from_raw(entry.handle))
                         }
                         vk::DescriptorType::STORAGE_BUFFER
+                        | vk::DescriptorType::UNIFORM_BUFFER
                         | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => buffer_infos.push(
                             vk::DescriptorBufferInfo::default()
                                 .buffer(vk::Buffer::from_raw(entry.handle))
@@ -710,6 +766,7 @@ impl Encoder {
                             ))
                         }
                         vk::DescriptorType::STORAGE_BUFFER
+                        | vk::DescriptorType::UNIFORM_BUFFER
                         | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
                             next_buffer += 1;
                             write.buffer_info(std::slice::from_ref(&buffer_infos[next_buffer - 1]))
@@ -786,12 +843,14 @@ impl Encoder {
                 | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
                     texel_views.push(vk::BufferView::from_raw(entry.handle))
                 }
-                vk::DescriptorType::STORAGE_BUFFER => buffer_infos.push(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(vk::Buffer::from_raw(entry.handle))
-                        .offset(entry.offset)
-                        .range(entry.range),
-                ),
+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(vk::Buffer::from_raw(entry.handle))
+                            .offset(entry.offset)
+                            .range(entry.range),
+                    )
+                }
                 vk::DescriptorType::SAMPLER => image_infos.push(
                     vk::DescriptorImageInfo::default().sampler(vk::Sampler::from_raw(entry.handle)),
                 ),
@@ -814,7 +873,7 @@ impl Encoder {
                     next_texel += 1;
                     write.texel_buffer_view(std::slice::from_ref(&texel_views[next_texel - 1]))
                 }
-                vk::DescriptorType::STORAGE_BUFFER => {
+                vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER => {
                     next_buffer += 1;
                     write.buffer_info(std::slice::from_ref(&buffer_infos[next_buffer - 1]))
                 }

@@ -1992,9 +1992,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecItemUpdate", I32, P, P),
     sig!("SecCertificateCreateWithData", P, P, P),
     sig!("SecPolicyCreateBasicX509", P),
+    sig!("SecPolicyCreateSSL", P, BOOL, P),
+    sig!("SecCertificateCopySubjectSummary", P, P),
     sig!("SecTrustCreateWithCertificates", I32, P, P, P),
     sig!("SecTrustSetOptions", I32, P, U32),
     sig!("SecTrustEvaluate", I32, P, P),
+    sig!("SecTrustEvaluateWithError", BOOL, P, P),
+    sig!("SecTrustSetAnchorCertificates", I32, P, P),
+    sig!("SecTrustSetAnchorCertificatesOnly", I32, P, BOOL),
+    sig!("SecTrustSetVerifyDate", I32, P, P),
+    sig!("SecTrustSetOCSPResponse", I32, P, P),
     sig!("SecRandomCopyBytes", I32, P, U64, P),
     //
     // `SCDynamicStoreCreate`'s third argument is a callback the host invokes on

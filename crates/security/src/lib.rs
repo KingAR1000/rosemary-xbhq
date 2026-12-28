@@ -1,3 +1,4 @@
+mod chain;
 pub mod codesign;
 pub mod keychain;
 mod requirement;

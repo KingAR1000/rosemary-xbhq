@@ -25,9 +25,9 @@ pub use specialize::{
     metal_data_type_of_encoding, metal_data_type_size, specialize,
 };
 pub use spirv::{
-    EntryArtifact, FunctionConstantInfo, FunctionReflection, RejectedEntry, RequiredFeatures,
-    ResourceBinding, StageVariable, TargetProfile, TranslatedLibrary, WORKGROUP_SIZE_SPEC_IDS,
-    emit_spirv,
+    EntryArtifact, FunctionConstantInfo, FunctionReflection, MAX_UNIFORM_SIZE, RejectedEntry,
+    RequiredFeatures, ResourceBinding, StageVariable, TargetProfile, TranslatedLibrary,
+    WORKGROUP_SIZE_SPEC_IDS, emit_spirv,
 };
 
 /// One entry point declared by a parsed source library.

@@ -237,6 +237,9 @@ impl Gpu {
                 .ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
                 .descriptor_count(CAPACITY * 4),
             vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(CAPACITY * 4),
+            vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(CAPACITY * 4),
             vk::DescriptorPoolSize::default()
