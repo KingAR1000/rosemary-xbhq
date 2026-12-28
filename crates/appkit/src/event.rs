@@ -666,7 +666,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if down && !modifier {
                 let typed = match SCRIPTED_TEXT.with(|scripted| scripted.take()) {
                     Some(scripted) => scripted,
-                    None => sdl3::video::take_next_text().or_else(|| layout_text(window, &text)),
+                    None => sdl3::video::take_next_text().or_else(|| {
+                        let key = crate::keymap::layout_key(scancode, key, modifiers);
+                        layout_text(window, &crate::keymap::characters(scancode, key))
+                    }),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);

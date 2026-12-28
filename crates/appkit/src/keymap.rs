@@ -726,8 +726,24 @@ pub fn is_modifier(scancode: u32) -> bool {
 /// `-charactersIgnoringModifiers` both honor shift: Shift-/ is "?", not "/".
 /// A guest that sees "/" there acts on a slash the user never typed.
 pub fn typed_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
-    let shifting = sdl_modifiers & (keymod::SHIFT | keymod::CAPS | keymod::MODE);
-    if shifting == 0 {
+    match sdl_modifiers & SHIFTING {
+        0 => keycode,
+        shifting => sdl3::video::key_from_scancode(scancode, shifting).unwrap_or(keycode),
+    }
+}
+
+/// The modifiers that choose which of its characters a key types.
+const SHIFTING: u16 = keymod::SHIFT | keymod::CAPS | keymod::MODE;
+
+/// The keycode of the character a key types on the user's own layout.
+///
+/// An event's keycode is not that on a Cyrillic or Greek layout: SDL reports
+/// the Latin letter in the key's place, so that shortcuts keep working, and
+/// on AZERTY the digit rather than the character on the number row.
+pub fn layout_key(scancode: u32, keycode: u32, sdl_modifiers: u16) -> u32 {
+    let shifting = sdl_modifiers & SHIFTING;
+    // A desktop client's own SDL never sees the user's layout.
+    if shifting == 0 && sdl3::desktop::active() {
         return keycode;
     }
     sdl3::video::key_from_scancode(scancode, shifting).unwrap_or(keycode)
