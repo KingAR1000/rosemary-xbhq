@@ -583,7 +583,13 @@ fn claim_application(
                 false => Launch::Open,
             },
         ),
-        false => (rosemary::bundle::enclosing(executable)?, Launch::Direct),
+        false => {
+            let bundle = rosemary::bundle::enclosing(executable)?;
+            if !is_program_of(&bundle, executable) {
+                return None;
+            }
+            (bundle, Launch::Direct)
+        }
     };
     server_cli::configure();
     let urls: Vec<String> = args
@@ -613,6 +619,19 @@ fn claim_application(
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+/// Whether `executable` is the program `bundle` is launched as, rather than a
+/// helper kept beside it. A Mac lists only the first as the application: a
+/// crash handler listed too makes a program that counts its own instances find
+/// one more than there are.
+fn is_program_of(bundle: &std::path::Path, executable: &std::path::Path) -> bool {
+    foundation::bundle::Layout::at(bundle).is_some_and(|layout| {
+        match (layout.executable.canonicalize(), executable.canonicalize()) {
+            (Ok(program), Ok(executable)) => program == executable,
+            _ => layout.executable == executable,
+        }
+    })
 }
 
 /// `rosemary aot`: load the program as `run` would, compile it into the code
