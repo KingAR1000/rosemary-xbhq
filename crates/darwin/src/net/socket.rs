@@ -410,6 +410,21 @@ unsafe extern "C" fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> 
     unsafe { libc::recv(fd, buf, len, flags_to_host(flags)) }
 }
 
+#[repr(C)]
+struct SendResult {
+    bytes: isize,
+    secondary: usize,
+}
+
+impl SendResult {
+    fn new(bytes: isize) -> Self {
+        Self {
+            bytes,
+            secondary: 0,
+        }
+    }
+}
+
 /// `ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t)`
 ///
 /// # Safety
@@ -423,12 +438,12 @@ unsafe extern "C" fn sendto(
     flags: i32,
     address: *const c_void,
     addrlen: u32,
-) -> isize {
+) -> SendResult {
     let host_flags = sending_flags(fd, flags);
     if address.is_null() {
         // SAFETY: a connected socket, which is what a null address means.
         let sent = unsafe { libc::sendto(fd, buf, len, host_flags, core::ptr::null(), 0) };
-        return half_close_if_asked(fd, flags, sent, len);
+        return SendResult::new(half_close_if_asked(fd, flags, sent, len));
     }
     let host = match unsafe { addr::to_host(address, addrlen) }
         .and_then(|host| super::local::check(&host).map(|()| host))
@@ -436,12 +451,12 @@ unsafe extern "C" fn sendto(
         Ok(host) => host,
         Err(errno) => {
             crate::errno::set(errno);
-            return -1;
+            return SendResult::new(-1);
         }
     };
     // SAFETY: the caller's buffer and an address this function owns.
     let sent = unsafe { libc::sendto(fd, buf, len, host_flags, host.as_ptr(), host.len()) };
-    half_close_if_asked(fd, flags, sent, len)
+    SendResult::new(half_close_if_asked(fd, flags, sent, len))
 }
 
 /// `ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *)`
@@ -1754,10 +1769,8 @@ mod tests {
         );
 
         // SAFETY: one readable byte and a sixteen-byte address of that length.
-        assert_eq!(
-            unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) },
-            1
-        );
+        let sent = unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) };
+        assert_eq!((sent.bytes, sent.secondary), (1, 0));
 
         let mut got = [0u8; 1];
         let mut iov = libc::iovec {
@@ -1962,7 +1975,11 @@ mod tests {
                 );
                 let sent = match api {
                     "send" => send(fd, data, buffer.len(), flags),
-                    "sendto" => sendto(fd, data, buffer.len(), flags, core::ptr::null(), 0),
+                    "sendto" => {
+                        let result = sendto(fd, data, buffer.len(), flags, core::ptr::null(), 0);
+                        assert_eq!(result.secondary, 0);
+                        result.bytes
+                    }
                     _ => {
                         let mut iov = [libc::iovec {
                             iov_base: buffer.as_mut_ptr().cast(),
