@@ -1,8 +1,19 @@
-> **XylarBlox's fork.** This is XylarBloxHQ's build of [microlift/rosemary](https://github.com/microlift/rosemary), kept on the
-> `xbhq` branch and released as `0.6.2-xbhq.N` for x86-64 and aarch64 Linux. It carries the changes XylarBlox needs
-> before they reach upstream: performance work (see [docs/rosemary-xbhq-performance.md](docs/rosemary-xbhq-performance.md)), the
-> WebKit bridge, display sync and the video memory setting. Everything else is upstream's, GPL-3.0. XylarBlox installs
-> either this build or upstream's from its Rosemary settings.
+> **This is XylarBlox's build of Rosemary.** It is a fork of [microlift/rosemary](https://github.com/microlift/rosemary),
+> released as `0.6.2-xbhq.N` for x86-64 and aarch64 Linux. [XylarBlox](https://github.com/XylarBloxHQ/XylarBlox)
+> downloads it and keeps it up to date, so to play Roblox you don't need to install anything from here.
+>
+> It adds what XylarBlox needs before it reaches upstream:
+>
+> - **Performance:** less work on the game's main thread, and OpenGL drivers that can use a second one. See the
+>   [measurements and plan](docs/rosemary-xbhq-performance.md).
+> - **Display and input:** display sync, the video memory setting, shift lock on Wayland and typing in your own
+>   keyboard layout from the first key.
+> - **Privacy:** XylarBlox can keep the microphone, clipboard, computer name and local network from Roblox.
+> - **Web pages:** the WebKit bridge that opens Roblox's sign-in and web pages.
+>
+> Something wrong with this build? Tell [XylarBlox](https://github.com/XylarBloxHQ/XylarBlox/issues), not upstream.
+> Everything below is upstream's own README, and its Discord, Butter and downloads are upstream's too. The licence is
+> GPL-3.0, like upstream.
 
 # Rosemary
 
