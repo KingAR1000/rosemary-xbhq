@@ -258,3 +258,142 @@ fn destroy(overlay: &Overlay) {
         (c.flush)(overlay.display as Proxy);
     }
 }
+
+/// What each popup shows, by window.
+static POPUPS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// Draw a popup into shared memory rather than SDL's window surface.
+///
+/// SDL backs that surface with an OpenGL context of its own for each window.
+/// A frame overlay preloaded into the process then draws over the popup too,
+/// and MangoHud 0.8.4 drops the font the game's frames use when such a context
+/// goes, so its text vanishes for good once a menu or the full-screen title bar
+/// has closed. A popup changes rarely enough to need no GPU.
+///
+/// Hands `body` back when the window is not a popup on Wayland.
+pub(crate) fn present_popup<F>(window: Window, body: F) -> Result<bool, F>
+where
+    F: FnOnce(&video::Presentation) -> bool,
+{
+    let flags = video::window_flags(window);
+    if flags & video::flags::POPUP_MENU == 0 {
+        return Err(body);
+    }
+    // A buffer on a surface that has no role yet is a protocol error.
+    if flags & video::flags::HIDDEN != 0 {
+        return Ok(false);
+    }
+    let (Some((display, at)), Some((width, height))) = (
+        video::wayland_surface(window),
+        video::window_size_in_pixels(window),
+    ) else {
+        return Err(body);
+    };
+    if width <= 0 || height <= 0 {
+        return Err(body);
+    }
+    let transparent = flags & video::flags::TRANSPARENT != 0;
+    // Before the runtime's lock: `body` is the caller's code.
+    let mut pixels = vec![0u32; width as usize * height as usize];
+    let ready = with_runtime(display, |_, _| ()).is_some();
+    if !ready {
+        return Err(body);
+    }
+    let drew = body(&video::Presentation {
+        width,
+        height,
+        pitch: width * 4,
+        format: match transparent {
+            true => video::pixel_format::ARGB8888,
+            false => video::pixel_format::XRGB8888,
+        },
+        pixels: pixels.as_mut_ptr().cast(),
+    });
+    if !drew {
+        return Ok(false);
+    }
+    if !transparent {
+        make_opaque(&mut pixels);
+    }
+    let _commits = crate::compositor::guard();
+    let shown = with_runtime(display, |c, rt| {
+        // SAFETY: globals bound on SDL's display.
+        let buffer = unsafe { shm_buffer(c, rt, width, height, |to| to.copy_from_slice(&pixels)) }?;
+        // SAFETY: SDL's live surface for this window, whose scale and viewport
+        // SDL has set for a buffer of the window's size in pixels.
+        unsafe {
+            (c.marshal)(
+                at,
+                surface::ATTACH,
+                std::ptr::null(),
+                1,
+                0,
+                buffer,
+                0i32,
+                0i32,
+            );
+            (c.marshal)(
+                at,
+                surface::DAMAGE,
+                std::ptr::null(),
+                1,
+                0,
+                0i32,
+                0i32,
+                i32::MAX,
+                i32::MAX,
+            );
+            (c.marshal)(at, surface::COMMIT, std::ptr::null(), 1, 0);
+        }
+        let mut popups = POPUPS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = popups
+            .get_or_insert_with(HashMap::new)
+            .insert(window as usize, buffer as usize);
+        // SAFETY: proxies this module made on the runtime's queue.
+        unsafe {
+            if let Some(before) = before {
+                (c.marshal)(before as Proxy, 0, std::ptr::null(), 1, DESTROY);
+            }
+            // Drop the buffer releases nothing here listens for.
+            (c.dispatch_queue_pending)(display, rt.queue as *mut c_void);
+            Some((c.flush)(display) >= 0)
+        }
+    });
+    Ok(shown.flatten().unwrap_or(false))
+}
+
+/// Whatever the painter left in the byte an opaque window does not have.
+fn make_opaque(pixels: &mut [u32]) {
+    pixels.iter_mut().for_each(|pixel| *pixel |= 0xff00_0000);
+}
+
+/// Let go of what `window` showed, once its surface is gone.
+pub(crate) fn forget_popup(window: Window) {
+    let buffer = POPUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|popups| popups.remove(&(window as usize)));
+    if let (Some(buffer), Some(c)) = (buffer, crate::wayland_mask::client()) {
+        // SAFETY: a proxy this module made, destroyed once.
+        unsafe { (c.marshal)(buffer as Proxy, 0, std::ptr::null(), 1, DESTROY) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_is_no_popup_keeps_its_painter() {
+        let body = |_: &video::Presentation| -> bool { panic!("painted without a window") };
+        assert!(present_popup(std::ptr::null_mut(), body).is_err());
+    }
+
+    #[test]
+    fn opaque_popups_keep_their_colours() {
+        let mut pixels = [0x0012_3456, 0x80ab_cdef];
+        make_opaque(&mut pixels);
+        assert_eq!(pixels, [0xff12_3456, 0xffab_cdef]);
+    }
+}

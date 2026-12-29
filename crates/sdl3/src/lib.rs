@@ -3545,6 +3545,11 @@ pub mod video {
         if vulkan::owns_window(window) {
             return false;
         }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let body = match crate::wayland_overlay::present_popup(window, body) {
+            Ok(drew) => return drew,
+            Err(body) => body,
+        };
         present_native(window, None, body)
     }
 
@@ -4307,6 +4312,8 @@ pub mod video {
         forget_native_window_family(window);
         // SAFETY: the SDL owner thread has finished using this window.
         keep_gl_context(|| unsafe { f(window) });
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        crate::wayland_overlay::forget_popup(window);
     }
 
     pub fn set_window_title(window: Window, title: &CStr) -> bool {
