@@ -73,6 +73,67 @@ pub fn physical_memory() -> u64 {
     u64::try_from(pages).unwrap_or(0) * page_size()
 }
 
+const BYTES_PER_MEGABYTE: u64 = 1 << 20;
+
+/// `ROSEMARY_VIDEO_MEMORY_MB`: what the user says the GPU has, for a driver
+/// that cannot say so itself.
+pub fn video_memory_override() -> Option<u64> {
+    static OVERRIDE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        std::env::var("ROSEMARY_VIDEO_MEMORY_MB")
+            .ok()
+            .and_then(|megabytes| megabytes_to_bytes(&megabytes))
+    });
+    *OVERRIDE
+}
+
+fn megabytes_to_bytes(text: &str) -> Option<u64> {
+    let megabytes = text.trim().parse::<u64>().ok().filter(|&m| m > 0)?;
+    megabytes.checked_mul(BYTES_PER_MEGABYTE)
+}
+
+/// The largest dedicated memory a DRM driver reports, which amdgpu and xe
+/// publish as `mem_info_vram_total`, in bytes.
+pub fn dedicated_video_memory() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let cards = std::fs::read_dir("/sys/class/drm").ok()?;
+    cards
+        .filter_map(Result::ok)
+        .filter_map(|card| {
+            std::fs::read_to_string(card.path().join("device/mem_info_vram_total")).ok()
+        })
+        .filter_map(|text| text.trim().parse::<u64>().ok())
+        .max()
+}
+
+/// The video memory a display's framebuffer service reports.
+///
+/// The property is read into 32 signed bits, so it stops one megabyte short of
+/// two gigabytes.
+pub fn framebuffer_memory() -> u64 {
+    framebuffer_memory_from(
+        video_memory_override(),
+        dedicated_video_memory(),
+        physical_memory(),
+    )
+}
+
+fn framebuffer_memory_from(
+    chosen: Option<u64>,
+    dedicated: Option<u64>,
+    physical_memory: u64,
+) -> u64 {
+    /// Less than this is the carve-out of an integrated GPU, which draws from
+    /// system memory beyond it.
+    const LEAST_DEDICATED: u64 = 1024 * BYTES_PER_MEGABYTE;
+    const MOST: u64 = 2047 * BYTES_PER_MEGABYTE;
+    chosen
+        .or(dedicated.filter(|&bytes| bytes >= LEAST_DEDICATED))
+        .unwrap_or_else(|| (physical_memory / 4).max(dedicated.unwrap_or(0)))
+        .min(MOST)
+}
+
 /// How long a memory reading is reused: programs poll it every frame, and each
 /// fresh one reads and parses a file such as `/proc/meminfo`.
 const MEMORY_READING_LIFETIME: std::time::Duration = std::time::Duration::from_millis(100);
@@ -187,5 +248,32 @@ mod tests {
     #[test]
     fn free_swap_fits_in_the_total() {
         assert!(swap().is_none_or(|swap| swap.free <= swap.total));
+    }
+
+    #[test]
+    fn video_memory_override_is_whole_positive_megabytes() {
+        assert_eq!(megabytes_to_bytes(" 2048\n"), Some(2048 << 20));
+        for refused in ["0", "-1", "2g", "", "18446744073709551615"] {
+            assert_eq!(megabytes_to_bytes(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn framebuffer_memory_fits_every_kind_of_gpu() {
+        const GIGABYTE: u64 = 1 << 30;
+        let most = 2047 << 20;
+        assert_eq!(
+            framebuffer_memory_from(None, Some(8 * GIGABYTE), 16 * GIGABYTE),
+            most
+        );
+        assert_eq!(
+            framebuffer_memory_from(None, Some(GIGABYTE / 2), 16 * GIGABYTE),
+            most
+        );
+        assert_eq!(framebuffer_memory_from(None, None, 4 * GIGABYTE), GIGABYTE);
+        assert_eq!(
+            framebuffer_memory_from(Some(256 << 20), Some(8 * GIGABYTE), 0),
+            256 << 20
+        );
     }
 }

@@ -9,8 +9,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use static_init::dynamic;
-
 use appkit::opengl as context;
 
 /// `CGLError`. Only the ones this module can produce are named.
@@ -23,8 +21,6 @@ const K_CGL_BAD_PROPERTY: CGLError = 10001;
 const K_CGL_BAD_RENDERER_INFO: CGLError = 10003;
 /// `kCGLBadValue`: a null out-parameter.
 const K_CGL_BAD_VALUE: CGLError = 10008;
-
-const BYTES_PER_MEGABYTE: u64 = 1 << 20;
 
 /// `CGLRendererProperty`, in the numbering `<OpenGL/CGLRenderers.h>` gives.
 mod property {
@@ -229,7 +225,7 @@ fn memory_bytes() -> u64 {
     // context exists - a launcher checking the hardware before the game makes
     // one - and a GPU's memory does not change between contexts.
     static LAST: AtomicU64 = AtomicU64::new(0);
-    if let Some(bytes) = memory_from_environment() {
+    if let Some(bytes) = starnix::system::video_memory_override() {
         return bytes;
     }
     if let Some(bytes) = memory_from_driver() {
@@ -237,40 +233,9 @@ fn memory_bytes() -> u64 {
         return bytes;
     }
     match LAST.load(Ordering::Relaxed) {
-        0 => memory_from_sysfs().unwrap_or_else(memory_shared_with_system),
+        0 => starnix::system::dedicated_video_memory().unwrap_or_else(memory_shared_with_system),
         bytes => bytes,
     }
-}
-
-/// `ROSEMARY_VIDEO_MEMORY_MB`: what the user says the GPU has, for a driver
-/// that cannot say so itself.
-fn memory_from_environment() -> Option<u64> {
-    #[dynamic]
-    static OVERRIDE: Option<u64> = std::env::var("ROSEMARY_VIDEO_MEMORY_MB")
-        .ok()
-        .and_then(|megabytes| megabytes_to_bytes(&megabytes));
-    *OVERRIDE
-}
-
-fn megabytes_to_bytes(text: &str) -> Option<u64> {
-    let megabytes = text.trim().parse::<u64>().ok().filter(|&m| m > 0)?;
-    megabytes.checked_mul(BYTES_PER_MEGABYTE)
-}
-
-/// With no context: the largest dedicated memory a DRM driver reports, which
-/// amdgpu and xe publish as `mem_info_vram_total`, in bytes.
-fn memory_from_sysfs() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let cards = std::fs::read_dir("/sys/class/drm").ok()?;
-    cards
-        .filter_map(Result::ok)
-        .filter_map(|card| {
-            std::fs::read_to_string(card.path().join("device/mem_info_vram_total")).ok()
-        })
-        .filter_map(|text| text.trim().parse::<u64>().ok())
-        .max()
 }
 
 /// A GPU with no memory of its own - an integrated one, which i915 is - draws
@@ -456,14 +421,6 @@ mod tests {
             unsafe { CGLDestroyRendererInfo(rend) },
             K_CGL_BAD_RENDERER_INFO
         );
-    }
-
-    #[test]
-    fn video_memory_override_is_whole_positive_megabytes() {
-        assert_eq!(megabytes_to_bytes(" 2048\n"), Some(2048 << 20));
-        for refused in ["0", "-1", "2g", "", "18446744073709551615"] {
-            assert_eq!(megabytes_to_bytes(refused), None, "{refused:?}");
-        }
     }
 
     /// A GPU past two gigabytes still reads as a positive count of megabytes,

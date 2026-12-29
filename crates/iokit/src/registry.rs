@@ -15,6 +15,10 @@ type KernReturn = i32;
 /// `mach_port_t`, represented by SDL instance ids or synthetic iterator handles.
 type IoObject = u32;
 
+/// The `io_service_t` of the framebuffer behind every display. Above the SDL
+/// instance ids and below the iterator handles.
+pub const FRAMEBUFFER_SERVICE: IoObject = 0x4642_0000;
+
 const SUCCESS: IOReturn = 0;
 /// `kIOReturnNoDevice`. The honest failure for a lookup in an empty registry,
 /// and distinct from `kIOReturnError` so a caller that tells them apart can.
@@ -302,6 +306,15 @@ fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
     }
 }
 
+fn framebuffer_property(key: &[u8]) -> CFTypeRef {
+    match key {
+        b"IOFBMemorySize" => collections::new_number(collections::Number::Integer(
+            starnix::system::framebuffer_memory() as i64,
+        )),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 fn device_usage_pairs(device: &crate::hid::Device) -> CFTypeRef {
     let page = corefoundation::string::from_bytes(b"DeviceUsagePage", false);
     let usage = corefoundation::string::from_bytes(b"DeviceUsage", false);
@@ -409,9 +422,13 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperty(
     let key = unsafe { corefoundation::string::as_string(key) }
         .map(|s| s.utf8())
         .unwrap_or_default();
-    let value = crate::api::device_for_service(entry)
-        .map(|device| property(&device, &key))
-        .unwrap_or(std::ptr::null_mut());
+    let value = if entry == FRAMEBUFFER_SERVICE {
+        framebuffer_property(&key)
+    } else {
+        crate::api::device_for_service(entry)
+            .map(|device| property(&device, &key))
+            .unwrap_or(std::ptr::null_mut())
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperty entry={entry} key={} -> {}",
         String::from_utf8_lossy(&key),
@@ -591,6 +608,9 @@ pub unsafe extern "C" fn IORegistryEntryCreateIterator(
 /// reports HID classes for live controller services.
 pub unsafe extern "C" fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> u32 {
     let class = unsafe { corefoundation::string::cstr_bytes(class) };
+    if object == FRAMEBUFFER_SERVICE {
+        return class.is_some_and(|c| c == b"IOFramebuffer") as u32;
+    }
     (class.is_some_and(|c| c == b"IOHIDDevice" || c == b"IOHIDDevice2")
         && crate::api::device_for_service(object).is_some()) as u32
 }
@@ -725,7 +745,7 @@ pub unsafe extern "C" fn KextManagerCopyLoadedKextInfo(
 /// `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t, IOOptionBits)`.
 ///
 /// Empty, which is what IOGraphicsLib answers when no display service stands
-/// behind the framebuffer - and `CGDisplayIOServicePort` names none here.
+/// behind the framebuffer, as none does here.
 /// Never null, as on a Mac.
 pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
     _framebuffer: u32,
@@ -771,5 +791,29 @@ exports::exports! {
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framebuffer_service_reports_its_video_memory() {
+        let key = corefoundation::string::from_bytes(b"IOFBMemorySize", false);
+        // SAFETY: a live CFString key, and a property this test releases.
+        unsafe {
+            let value =
+                IORegistryEntryCreateCFProperty(FRAMEBUFFER_SERVICE, key, std::ptr::null(), 0);
+            let bytes = collections::number(value).expect("a CFNumber").as_i64();
+            assert_eq!(bytes as u64, starnix::system::framebuffer_memory());
+            assert!(i32::try_from(bytes).is_ok());
+            corefoundation::api::CFRelease(value);
+            corefoundation::api::CFRelease(key);
+            assert_eq!(
+                IOObjectConformsTo(FRAMEBUFFER_SERVICE, c"IOFramebuffer".as_ptr()),
+                1
+            );
+        }
     }
 }

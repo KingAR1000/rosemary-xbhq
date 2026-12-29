@@ -9,6 +9,7 @@ license.workspace = true
 exports.workspace = true
 objc.workspace = true
 corefoundation.workspace = true
+starnix.workspace = true
 sdl3.workspace = true
 libc.workspace = true
 

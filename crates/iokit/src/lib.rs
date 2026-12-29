@@ -6,6 +6,7 @@ pub mod manager;
 pub mod power;
 pub mod queue;
 pub mod registry;
+pub use registry::FRAMEBUFFER_SERVICE;
 mod schedule;
 pub mod value;
 

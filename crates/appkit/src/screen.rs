@@ -1236,12 +1236,11 @@ pub unsafe extern "C" fn CGDisplayGammaTableCapacity(_display: u32) -> u32 {
 
 /// `io_service_t CGDisplayIOServicePort(CGDirectDisplayID)`.
 ///
-/// `MACH_PORT_NULL`, which is what a Mac answers for a display with no IOKit
-/// service behind it. There is no IORegistry here, and a fabricated port number
-/// would be one a caller went on to send a message to.
+/// The one framebuffer service `iokit` keeps, whichever display is asked for:
+/// programs look up their video memory through it.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayIOServicePort(_display: u32) -> u32 {
-    0
+    iokit::FRAMEBUFFER_SERVICE
 }
 
 /// The display id a screen stands for, for `CVDisplayLink` and its relatives.

@@ -167,6 +167,7 @@ dependencies = [
  "exports",
  "foundation",
  "gamecontroller",
+ "iokit",
  "iosurface",
  "libc",
  "objc",
@@ -2143,6 +2144,7 @@ dependencies = [
  "libc",
  "objc",
  "sdl3",
+ "starnix",
 ]
 
 [[package]]
