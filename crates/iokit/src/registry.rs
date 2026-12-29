@@ -18,6 +18,7 @@ type IoObject = u32;
 /// The `io_service_t` of the framebuffer behind every display. Above the SDL
 /// instance ids and below the iterator handles.
 pub const FRAMEBUFFER_SERVICE: IoObject = 0x4642_0000;
+const FRAMEBUFFER_MEMORY_KEY: &[u8] = b"IOFBMemorySize";
 
 const SUCCESS: IOReturn = 0;
 /// `kIOReturnNoDevice`. The honest failure for a lookup in an empty registry,
@@ -63,17 +64,17 @@ pub unsafe extern "C" fn IOServiceMatching(name: *const c_char) -> CFTypeRef {
         None => return empty_dictionary(),
     };
     let key = corefoundation::string::from_bytes(b"IOProviderClass", false);
-    matching_dictionary(key, value)
+    dictionary_of_one(key, value)
 }
 
 /// `CFMutableDictionaryRef IORegistryEntryIDMatching(uint64_t entryID)`.
 pub unsafe extern "C" fn IORegistryEntryIDMatching(entry: u64) -> CFTypeRef {
     let key = corefoundation::string::from_bytes(b"IORegistryEntryID", false);
     let value = collections::new_number(collections::Number::Integer(entry as i64));
-    matching_dictionary(key, value)
+    dictionary_of_one(key, value)
 }
 
-fn matching_dictionary(key: CFTypeRef, value: CFTypeRef) -> CFTypeRef {
+fn dictionary_of_one(key: CFTypeRef, value: CFTypeRef) -> CFTypeRef {
     let dictionary = collections::new_dictionary(
         &[(key, value)],
         Policy::from_key_callbacks(),
@@ -308,11 +309,18 @@ fn property(device: &crate::hid::Device, key: &[u8]) -> CFTypeRef {
 
 fn framebuffer_property(key: &[u8]) -> CFTypeRef {
     match key {
-        b"IOFBMemorySize" => collections::new_number(collections::Number::Integer(
+        FRAMEBUFFER_MEMORY_KEY => collections::new_number(collections::Number::Integer(
             starnix::system::framebuffer_memory() as i64,
         )),
         _ => std::ptr::null_mut(),
     }
+}
+
+fn framebuffer_properties() -> CFTypeRef {
+    dictionary_of_one(
+        corefoundation::string::from_bytes(FRAMEBUFFER_MEMORY_KEY, false),
+        framebuffer_property(FRAMEBUFFER_MEMORY_KEY),
+    )
 }
 
 fn device_usage_pairs(device: &crate::hid::Device) -> CFTypeRef {
@@ -460,7 +468,11 @@ pub unsafe extern "C" fn IORegistryEntryCreateCFProperties(
     _allocator: CFTypeRef,
     _options: u32,
 ) -> KernReturn {
-    let values = crate::api::device_for_service(entry).map(|device| registry_properties(&device));
+    let values = if entry == FRAMEBUFFER_SERVICE {
+        Some(framebuffer_properties())
+    } else {
+        crate::api::device_for_service(entry).map(|device| registry_properties(&device))
+    };
     crate::trace_hid(format_args!(
         "IORegistryEntryCreateCFProperties entry={entry} -> {}",
         values.is_some()
@@ -567,7 +579,7 @@ unsafe fn matching_on(key: &[u8], name: *const c_char) -> CFTypeRef {
     let Some(bytes) = (unsafe { corefoundation::string::cstr_bytes(name) }) else {
         return empty_dictionary();
     };
-    matching_dictionary(
+    dictionary_of_one(
         corefoundation::string::from_bytes(key, false),
         corefoundation::string::from_bytes(bytes, false),
     )
@@ -809,6 +821,20 @@ mod tests {
             assert_eq!(bytes as u64, starnix::system::framebuffer_memory());
             assert!(i32::try_from(bytes).is_ok());
             corefoundation::api::CFRelease(value);
+            let mut properties: CFTypeRef = std::ptr::null();
+            let answered = IORegistryEntryCreateCFProperties(
+                FRAMEBUFFER_SERVICE,
+                &mut properties,
+                std::ptr::null(),
+                0,
+            );
+            assert_eq!(answered, SUCCESS);
+            let held = collections::dictionary(properties)
+                .and_then(|contents| contents.get(key))
+                .and_then(|value| collections::number(value))
+                .expect("a CFNumber under the same key");
+            assert_eq!(held.as_i64(), bytes);
+            corefoundation::api::CFRelease(properties);
             corefoundation::api::CFRelease(key);
             assert_eq!(
                 IOObjectConformsTo(FRAMEBUFFER_SERVICE, c"IOFramebuffer".as_ptr()),
