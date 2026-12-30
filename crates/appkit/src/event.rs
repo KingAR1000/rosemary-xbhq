@@ -54,14 +54,16 @@ fn hold_same_batch_release(
 }
 
 /// Deliver what [`hold_same_batch_release`] kept, once a frame has run.
-fn release_held_keys() -> bool {
+fn release_held_keys(pressed: &mut Vec<(u32, u32)>) -> bool {
     if !FRAME_SINCE_HOLD.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let held = std::mem::take(&mut *HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner()));
     let any = !held.is_empty();
     for event in held {
-        deliver(event);
+        if let Some(event) = hold_same_batch_release(event, pressed) {
+            deliver(event);
+        }
     }
     any
 }
@@ -84,8 +86,8 @@ pub fn pump(app: Id) {
         debug_key();
         crate::script::run();
         trace_views();
-        delivered = release_held_keys();
         let mut pressed = Vec::new();
+        delivered = release_held_keys(&mut pressed);
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
             if let Some(event) = hold_same_batch_release(event, &mut pressed) {
@@ -524,6 +526,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         // Contents that did not change are not presented again on their own.
         Event::WindowExposed { window } => {
+            if game_input() {
+                reconcile_viewport(window);
+            }
             crate::decor::present_popup_again(window);
             crate::backing::present_again(sdl3::video::window_from_id(window));
         }
@@ -569,6 +574,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let object = object_for(window);
             if !gained {
                 PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
+                clear_warp();
                 crate::screen::forget_recentring();
                 crate::screen::release_relative_pointer(window);
             }
@@ -720,7 +726,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // can move on one axis until it crosses the region again. The
             // repair affects only cursor position, not the SDL raw deltas.
             crate::screen::repair_relative_pointer(id);
-            if take_warp_echo(x, y) {
+            if take_motion_echo(
+                x,
+                y,
+                !crate::screen::mouse_is_associated() || crate::screen::recentring(),
+            ) {
                 return;
             }
             // The first real motion after a warp is the one that reports it.
@@ -967,6 +977,59 @@ pub fn window_geometry_changed(object: Id) {
         });
     }
     post(id, window::DID_MOVE);
+}
+
+fn game_input() -> bool {
+    static ACTIVE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("ROSEMARY_GAME_INPUT").as_deref() == Ok("1"));
+    *ACTIVE
+}
+
+fn ends_chat(code: u16, modifiers: u64) -> bool {
+    use crate::keymap::flags;
+    use crate::keymap::vk;
+    modifiers & (flags::SHIFT | flags::COMMAND | flags::CONTROL | flags::OPTION) == 0
+        && matches!(code, vk::RETURN | vk::KEYPAD_ENTER | vk::ESCAPE)
+}
+
+fn stale_viewport(host: (i32, i32), view: (f64, f64), inset: f64) -> bool {
+    host.0 > 0
+        && f64::from(host.1) > inset
+        && ((f64::from(host.0) - view.0).abs() >= 1.0
+            || (f64::from(host.1) - inset - view.1).abs() >= 1.0)
+}
+
+fn reconcile_viewport(id: u32) {
+    let object = object_for(id);
+    if object.is_null()
+        || window::fullscreen_state_pending(object)
+        || window::fullscreen_frame(object).is_some()
+    {
+        return;
+    }
+    let content = window::content_view_of(object);
+    if content.is_null() || window::requested_size(object).is_none() {
+        return;
+    }
+    let sdl = unsafe { window::sdl_window(object) };
+    if sdl.is_null() {
+        return;
+    }
+    let Some((width, height)) = sdl3::video::window_size(sdl) else {
+        return;
+    };
+    let view = crate::view::frame_of(content).size;
+    if stale_viewport(
+        (width, height),
+        (view.width, view.height),
+        window::content_inset(object),
+    ) {
+        deliver(sdl3::video::Event::WindowResized {
+            window: id,
+            width,
+            height,
+        });
+    }
 }
 
 /// The SDL window an editing chord's Command went to, which is told when the
@@ -1261,7 +1324,10 @@ fn send_to_window(window: Id, event: Id) {
         objc::msg_send!(window, sel, event => Id; ());
     }
     if nsevent::kind_of(event) == kind::KEY_DOWN {
-        window::follow_key_interpretation(window);
+        let end_chat = game_input()
+            && nsevent::fields_of(event)
+                .is_some_and(|fields| ends_chat(fields.key_code, fields.modifiers));
+        window::follow_key_interpretation(window, end_chat);
     }
 }
 
@@ -1756,6 +1822,19 @@ static WARP_ECHO: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(N
 pub(crate) fn expect_warp_echo(from: (f32, f32), to: (f32, f32)) {
     let echo = (!lands_on(from, to)).then_some(to);
     *WARP_ECHO.lock().unwrap_or_else(|e| e.into_inner()) = echo;
+}
+
+fn clear_warp() {
+    WARP_ECHO.lock().unwrap_or_else(|e| e.into_inner()).take();
+    take_warp_delta();
+}
+
+fn take_motion_echo(x: f32, y: f32, relative: bool) -> bool {
+    if relative {
+        WARP_ECHO.lock().unwrap_or_else(|e| e.into_inner()).take();
+        return false;
+    }
+    take_warp_echo(x, y)
 }
 
 fn take_warp_echo(x: f32, y: f32) -> bool {
@@ -2597,6 +2676,29 @@ mod tests {
         assert!(!take_warp_echo(405.0, 300.0));
         assert!(take_warp_echo(400.2, 299.9));
         assert!(!take_warp_echo(400.0, 300.0));
+        expect_warp_echo((0.0, 0.0), (400.0, 300.0));
+        assert!(!take_motion_echo(400.0, 300.0, true));
+        assert!(!take_motion_echo(400.0, 300.0, false));
+        expect_warp_echo((0.0, 0.0), (400.0, 300.0));
+        clear_warp();
+        assert!(!take_warp_echo(400.0, 300.0));
+    }
+
+    #[test]
+    fn game_chat_ends_on_submit_and_cancel_only() {
+        use crate::keymap::vk;
+        for code in [vk::RETURN, vk::KEYPAD_ENTER, vk::ESCAPE] {
+            assert!(ends_chat(code, 0));
+        }
+        assert!(!ends_chat(0x0d, 0));
+        assert!(!ends_chat(vk::RETURN, crate::keymap::flags::SHIFT));
+    }
+
+    #[test]
+    fn exposed_viewport_accounts_for_chrome_and_zero_sizes() {
+        assert!(stale_viewport((5120, 1440), (1920.0, 1044.0), 36.0));
+        assert!(!stale_viewport((5120, 1440), (5120.0, 1404.0), 36.0));
+        assert!(!stale_viewport((0, 0), (5120.0, 1404.0), 36.0));
     }
 
     #[test]
@@ -2752,6 +2854,16 @@ mod held_key_tests {
         assert!(hold_same_batch_release(key(4, true), &mut pressed).is_some());
         assert_eq!(HELD_KEYS.lock().unwrap().len(), 2);
         assert!(!FRAME_SINCE_HOLD.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(hold_same_batch_release(key(7, false), &mut pressed).is_none());
+        let next = std::mem::take(&mut *HELD_KEYS.lock().unwrap());
+        let mut again = Vec::new();
+        assert_eq!(
+            next.into_iter()
+                .filter_map(|e| hold_same_batch_release(e, &mut again))
+                .count(),
+            2
+        );
+        assert_eq!(HELD_KEYS.lock().unwrap().len(), 1);
         HELD_KEYS.lock().unwrap().clear();
         // A release in a later batch than its press goes straight through.
         assert!(hold_same_batch_release(key(4, false), &mut Vec::new()).is_some());

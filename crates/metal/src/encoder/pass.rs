@@ -231,6 +231,20 @@ pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
     }
 }
 
+fn depth_load_op(action: u64, preserve: bool) -> vk::AttachmentLoadOp {
+    if preserve && action == MTL_LOAD_ACTION_DONT_CARE {
+        vk::AttachmentLoadOp::LOAD
+    } else {
+        load_op(action)
+    }
+}
+
+fn depth_load(action: u64) -> vk::AttachmentLoadOp {
+    static PRESERVE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("ROSEMARY_PRESERVE_DEPTH").as_deref() == Ok("1"));
+    depth_load_op(action, *PRESERVE)
+}
+
 /// Whether an `MTLStoreAction` asks for a multisample resolve.
 pub(super) fn resolves(metal: u64) -> bool {
     matches!(
@@ -904,7 +918,7 @@ fn gather_attachments(
                 aspect: vk::ImageAspectFlags::DEPTH,
                 bytes_per_texel: depth_bytes,
                 staging: vk::Buffer::null(),
-                load: load_op(descriptor.depth.load_action) == vk::AttachmentLoadOp::LOAD,
+                load: depth_load(descriptor.depth.load_action) == vk::AttachmentLoadOp::LOAD,
             },
             DepthStencilBridge {
                 original: stencil.image.image,
@@ -937,7 +951,7 @@ fn gather_attachments(
         });
         key.depth = Some((
             pass_texture.image.format,
-            load_op(attachment.load_action),
+            depth_load(attachment.load_action),
             store_op(),
         ));
         let first = key.colors.is_empty();
@@ -1873,6 +1887,16 @@ impl RenderPassDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_preservation_only_promotes_discarded_depth() {
+        use vk::AttachmentLoadOp as Op;
+        assert_eq!(depth_load_op(0, true), Op::LOAD);
+        assert_eq!(depth_load_op(0, false), Op::DONT_CARE);
+        assert_eq!(depth_load_op(1, true), Op::LOAD);
+        assert_eq!(depth_load_op(2, true), Op::CLEAR);
+        assert_eq!(load_op(0), Op::DONT_CARE);
+    }
 
     const DEPTH_STENCIL: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(
         vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw(),

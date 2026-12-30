@@ -847,6 +847,9 @@ impl Vm {
             return Err(VmError::TooDeep { pc: entry });
         }
         let in_host = state.signals().enter_guest();
+        let fp_flags = crate::jit::fp_environment()
+            .is_native()
+            .then(starnix::fp::take_flags);
         ctx.rsp = rsp;
         ctx.rip = entry;
         // The guest reads thread-specific data off `%gs` without calling
@@ -892,6 +895,9 @@ impl Vm {
         state.leave(outer_entry);
         state.depth.set(state.depth.get() - 1);
         state.rsp.set(saved_rsp);
+        if let Some(flags) = fp_flags {
+            starnix::fp::restore_flags(flags);
+        }
         state.signals().resume(state, in_host);
         // Everything but `rax` is read from the context the loop just finished
         // with, which is where the guest left it.
@@ -1020,6 +1026,7 @@ impl Vm {
                                 if let Some(fresh) = fresh {
                                     self.lift_successors(&lifted, &fresh, 1);
                                     self.queue_upgrade(pc, true);
+                                    let _ = starnix::fp::take_flags();
                                 }
                                 lifted
                             })
@@ -1760,6 +1767,9 @@ impl crate::exec::Execution for Vm {
         // takes away memory the code cache reads: they keep its books through
         // these instead.
         crate::smc::warm();
+        if crate::jit::fp_environment().is_native() {
+            darwin::signal::enter_handlers_in_default_fp_modes();
+        }
         darwin::mach::local::set_protect_hook(crate::shims::vmmap::protect_hook);
         darwin::mach::local::set_write_hook(crate::smc::before_write);
         darwin::vmmap::set_readability_hooks(crate::smc::revoke, crate::smc::restore);

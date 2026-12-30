@@ -865,6 +865,12 @@ pub fn observe(darwin: i32, on: bool) -> Result<(), c_int> {
     Ok(())
 }
 
+static GUEST_FP_MODES: AtomicBool = AtomicBool::new(false);
+
+pub fn enter_handlers_in_default_fp_modes() {
+    GUEST_FP_MODES.store(true, Ordering::Release);
+}
+
 type Handler1 = extern "C" fn(c_int);
 type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 
@@ -900,6 +906,9 @@ fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bo
 /// an `SA_SIGINFO` handler both structures, rebuilt in Darwin's numbering and
 /// layout. Async-signal-safe: no allocation, no locks.
 extern "C" fn deliver(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+    if GUEST_FP_MODES.load(Ordering::Relaxed) {
+        starnix::fp::enter_default_modes();
+    }
     if filtered(host, info, context) {
         return;
     }

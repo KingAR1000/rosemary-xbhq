@@ -3723,13 +3723,16 @@ fn update_text_input(receiver: Id) {
 /// A view may stay first responder and stop doing that - Roblox keeps a hidden
 /// text view focused and sends game keys around it - and a host input method
 /// left on would keep composing and offering accents for those keys.
-pub(crate) fn follow_key_interpretation(receiver: Id) {
+pub(crate) fn follow_key_interpretation(receiver: Id, end_chat: bool) {
     let window = window_of(receiver);
     let Some(host) = text_input_host(receiver) else {
         return;
     };
     if !crate::text::is_input_client(window.first_responder) {
         return;
+    }
+    if end_chat {
+        crate::text::begin_key_interpretation(window.first_responder);
     }
     let interpreting = crate::text::accepts_host_text(window.first_responder);
     if interpreting == sdl3::video::text_input_active(host) {

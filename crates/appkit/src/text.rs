@@ -19,6 +19,7 @@ struct Flags {
     /// Unretained, as every AppKit delegate is: the delegate owns the view.
     delegate: usize,
     text_storage: usize,
+    clear_background: bool,
 }
 
 /// State owned by an `NSTextField`, separate from the `NSTextView` AppKit uses
@@ -128,6 +129,51 @@ unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, delegate: Id) {
 
 unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
     get(receiver).delegate as Id
+}
+
+unsafe extern "C" fn set_draws_background(receiver: Id, _sel: Sel, on: u8) {
+    set(receiver, |f| f.clear_background = on == 0);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn draws_background(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(!get(receiver).clear_background)
+}
+
+fn system_color(name: &str) -> chrome::Color {
+    let (r, g, b, a) = crate::color::named_components(name).unwrap_or((0.0, 0.0, 0.0, 1.0));
+    chrome::Color {
+        r: r as f32,
+        g: g as f32,
+        b: b as f32,
+        a: a as f32,
+    }
+}
+
+fn look_or(receiver: Id, sel: Sel, system: &str) -> Id {
+    let set = unsafe { crate::props::get_object(receiver, sel) };
+    match set.is_null() {
+        true => crate::color::named_color(system).unwrap_or(set),
+        false => set,
+    }
+}
+
+unsafe extern "C" fn text_color(receiver: Id, sel: Sel) -> Id {
+    look_or(receiver, sel, "textColor")
+}
+
+unsafe extern "C" fn background_color(receiver: Id, sel: Sel) -> Id {
+    look_or(receiver, sel, "textBackgroundColor")
+}
+
+unsafe extern "C" fn set_look(receiver: Id, sel: Sel, value: Id) {
+    unsafe { crate::props::set_retained(receiver, sel, value) };
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn set_alignment(receiver: Id, sel: Sel, alignment: usize) {
+    unsafe { crate::props::set_integer(receiver, sel, alignment) };
+    crate::backing::needs_display(receiver);
 }
 
 /// The appearance flags, which are only ever set. Nothing draws, so there is
@@ -398,18 +444,23 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
     let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
-    canvas.fill_rect(
-        chrome::Rect::new(0.0, 0.0, w, h),
-        chrome::Color::rgba(255, 255, 255, 1.0),
-    );
+    if !get(receiver).clear_background {
+        let page = crate::props::object(receiver, "backgroundColor") as usize;
+        canvas.fill_rect(
+            chrome::Rect::new(0.0, 0.0, w, h),
+            crate::label::color_of(page, system_color("textBackgroundColor")),
+        );
+    }
     let text = read(receiver).text;
     if !text.is_empty() {
-        if let Some((font, _)) = crate::label::chrome_font(std::ptr::null_mut()) {
+        let font = crate::props::object(receiver, "font");
+        if let Some((face, size)) = crate::label::chrome_font(font) {
+            let ink = crate::props::object(receiver, "textColor") as usize;
             let style = TextStyle {
-                font,
-                size: TEXT_SIZE as f32,
-                color: chrome::Color::rgba(0, 0, 0, 1.0),
-                alignment: 0,
+                font: face,
+                size: if font.is_null() { TEXT_SIZE } else { size } as f32,
+                color: crate::label::color_of(ink, system_color("textColor")),
+                alignment: crate::props::integer(receiver, "alignment") as isize,
             };
             // Visible is the clip view's height when the view is in one.
             // SAFETY: a view of this crate's.
@@ -473,11 +524,17 @@ fn draw_page_lines(
         if baseline + descent < 0.0 || baseline - ascent > h {
             continue;
         }
+        let spare = w - LINE_PADDING - style.font.measure(line, style.size);
+        let x = match style.alignment {
+            1 => spare,
+            2 => (spare + LINE_PADDING) / 2.0,
+            _ => LINE_PADDING,
+        };
         canvas.draw_text(
             line,
             &style.font,
             style.size,
-            chrome::Point::new(LINE_PADDING, baseline),
+            chrome::Point::new(x, baseline),
             style.color,
         );
     }
@@ -1782,7 +1839,17 @@ pub(crate) fn install() {
         "setRichText:" => ignored_flag, c"v20@0:8c16";
         "setImportsGraphics:" => ignored_flag, c"v20@0:8c16";
         "setUsesFontPanel:" => ignored_flag, c"v20@0:8c16";
-        "setDrawsBackground:" => ignored_flag, c"v20@0:8c16";
+        "setDrawsBackground:" => set_draws_background, c"v20@0:8c16";
+        "drawsBackground" => draws_background, c"c16@0:8";
+        "setFont:" => set_look, c"v24@0:8@16";
+        "font" => crate::props::get_object, c"@16@0:8";
+        "setTextColor:" => set_look, c"v24@0:8@16";
+        "textColor" => text_color, c"@16@0:8";
+        "setBackgroundColor:" => set_look, c"v24@0:8@16";
+        "backgroundColor" => background_color, c"@16@0:8";
+        "setAlignment:" => set_alignment, c"v24@0:8q16";
+        "alignment" => crate::props::get_integer, c"q16@0:8";
+        "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "setHorizontallyResizable:" => ignored_flag, c"v20@0:8c16";
         "setVerticallyResizable:" => ignored_flag, c"v20@0:8c16";
         "string" => string, c"@16@0:8";
@@ -1831,7 +1898,6 @@ pub(crate) fn install() {
         "placeholderAttributedString" => crate::props::get_object, c"@16@0:8";
         "setPlaceholderAttributedString:" => set_placeholder_attributed_string,
             c"v24@0:8@16";
-        "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
     });
     let container = objc::class::lookup(c"NSTextContainer").expect("declared before its methods");
     crate::props::properties!(container, {
@@ -1870,6 +1936,23 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_overlay_can_disable_and_restore_its_background() {
+        let view = text_view();
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+            let read: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+            let getter = objc::sel::get("drawsBackground");
+            assert_eq!(read(view, getter), 1);
+            for enabled in [0, 1, 0] {
+                set(view, objc::sel::get("setDrawsBackground:"), enabled);
+                assert_eq!(read(view, getter), enabled);
+                assert_eq!(get(view).clear_background, enabled == 0);
+            }
+        }
+        objc::arc::release(view);
+    }
 
     /// Firefox's crash reporter tells its text view's container to track the
     /// view's width; the container is one object, made on first use.

@@ -26,6 +26,7 @@
 pub mod affinity;
 pub mod errno;
 pub mod fd;
+pub mod fp;
 pub mod fs;
 pub mod memory;
 pub mod net;
