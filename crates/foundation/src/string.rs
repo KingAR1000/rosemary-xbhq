@@ -62,6 +62,13 @@ pub unsafe fn bytes(receiver: Id) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+pub unsafe fn utf16(receiver: Id) -> Vec<u16> {
+    if let Some(string) = unsafe { corefoundation::string::as_string(receiver as CFTypeRef) } {
+        return string.utf16();
+    }
+    unsafe { subclass_units(receiver) }.unwrap_or_default()
+}
+
 /// The characters of an `NSString` whose class is not this runtime's - a
 /// guest's own subclass, such as a bridge's proxy for its language's strings -
 /// asked through the two methods every subclass implements, as a class

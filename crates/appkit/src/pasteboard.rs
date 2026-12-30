@@ -4,15 +4,175 @@ use corefoundation::api;
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 use corefoundation::collections;
+use corefoundation::string::{encoding, stream_encoding};
 use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
+use crate::pasteboard_manager::CLIPBOARD_NAME;
 
 /// `NSGeneralPboard`'s value, so `+generalPasteboard` and
 /// `+pasteboardWithName:NSGeneralPboard` are one board, as on a Mac.
 const GENERAL: &str = "Apple CFPasteboard general";
-const STRING: &str = "public.utf8-plain-text";
+pub(crate) const STRING: &str = "public.utf8-plain-text";
+const LEGACY_STRING: &str = "NSStringPboardType";
+const UTF16_STRING: &str = "public.utf16-plain-text";
+const UTF16_EXTERNAL_STRING: &str = "public.utf16-external-plain-text";
+const TEXT_FLAVORS: [&str; 4] = [STRING, LEGACY_STRING, UTF16_STRING, UTF16_EXTERNAL_STRING];
+const BYTE_ORDER_MARK: u16 = 0xFEFF;
+
+fn is_text(ty: &[u8]) -> bool {
+    TEXT_FLAVORS.iter().any(|text| text.as_bytes() == ty)
+}
+
+fn is_utf16(ty: &[u8]) -> bool {
+    ty == UTF16_STRING.as_bytes() || ty == UTF16_EXTERNAL_STRING.as_bytes()
+}
+
+fn utf16_units(ty: &[u8], bytes: &[u8]) -> Option<Vec<u16>> {
+    let (order, mark) = stream_encoding(bytes, encoding::UTF16);
+    let unmarked_external = mark == 0 && ty == UTF16_EXTERNAL_STRING.as_bytes();
+    let unit = if unmarked_external || order == encoding::UTF16_BE {
+        u16::from_be_bytes
+    } else {
+        u16::from_le_bytes
+    };
+    let (units, []) = bytes[mark..].as_chunks::<2>() else {
+        return None;
+    };
+    Some(units.iter().map(|&pair| unit(pair)).collect())
+}
+
+fn utf16_bytes(ty: &[u8], units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let mark = (ty == UTF16_EXTERNAL_STRING.as_bytes()).then_some(BYTE_ORDER_MARK);
+    mark.into_iter()
+        .chain(units)
+        .flat_map(u16::to_ne_bytes)
+        .collect()
+}
+
+fn decode_text(ty: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
+    if !is_utf16(ty) {
+        return Some(bytes.to_vec());
+    }
+    let text = String::from_utf16(&utf16_units(ty, bytes)?).ok()?;
+    Some(text.into_bytes())
+}
+
+fn encode_text(ty: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if !is_utf16(ty) {
+        return Some(text.to_vec());
+    }
+    Some(utf16_bytes(
+        ty,
+        std::str::from_utf8(text).ok()?.encode_utf16(),
+    ))
+}
+
+fn string_bytes(ty: &[u8], string: Id) -> Vec<u8> {
+    if !is_utf16(ty) {
+        return type_bytes(string);
+    }
+    utf16_bytes(ty, unsafe { foundation::string::utf16(string) })
+}
+
+fn text_string(ty: &[u8], bytes: &[u8]) -> Option<CFTypeRef> {
+    if !is_utf16(ty) {
+        return Some(corefoundation::string::from_bytes(bytes, false));
+    }
+    Some(corefoundation::string::from_utf16(&utf16_units(ty, bytes)?))
+}
+
+fn stored<'a>(entries: &'a [Entry], ty: &[u8]) -> Option<&'a Vec<u8>> {
+    entries.iter().find(|entry| entry.ty == ty)?.data.as_ref()
+}
+
+fn plain_text(entries: &[Entry]) -> Option<Vec<u8>> {
+    TEXT_FLAVORS
+        .iter()
+        .find_map(|ty| decode_text(ty.as_bytes(), stored(entries, ty.as_bytes())?))
+}
+
+fn read_flavor(entries: &[Entry], ty: &[u8]) -> Option<Vec<u8>> {
+    if let Some(bytes) = stored(entries, ty) {
+        return Some(bytes.clone());
+    }
+    if !is_text(ty) {
+        return None;
+    }
+    encode_text(ty, &plain_text(entries)?)
+}
+
+pub(crate) enum FlavorSource {
+    Stored,
+    Promised,
+    Translated,
+    PendingTranslation,
+}
+
+const TEXT_CONVERSIONS: [&str; 3] = [STRING, UTF16_STRING, UTF16_EXTERNAL_STRING];
+
+fn text_conversion(entries: &[Entry], promises: &[Promise]) -> Option<FlavorSource> {
+    if plain_text(entries).is_some_and(|text| std::str::from_utf8(&text).is_ok()) {
+        return Some(FlavorSource::Translated);
+    }
+    promises
+        .iter()
+        .any(|(source, _)| is_text(source))
+        .then_some(FlavorSource::PendingTranslation)
+}
+
+fn listed_flavors(entries: &[Entry], promises: &[Promise]) -> Vec<Vec<u8>> {
+    let mut listed: Vec<Vec<u8>> = entries.iter().map(|entry| entry.ty.clone()).collect();
+    if text_conversion(entries, promises).is_some() {
+        for ty in TEXT_CONVERSIONS {
+            if !listed.iter().any(|have| have == ty.as_bytes()) {
+                listed.push(ty.as_bytes().to_vec());
+            }
+        }
+    }
+    listed
+}
+
+const TEXT_ALIASES: [(&str, &str); 3] = [
+    (STRING, LEGACY_STRING),
+    (UTF16_STRING, "CorePasteboardFlavorType 0x75747874"),
+    (UTF16_EXTERNAL_STRING, "CorePasteboardFlavorType 0x75743136"),
+];
+
+fn board_uti(name: Id) -> Vec<u8> {
+    let ty = type_bytes(name);
+    TEXT_ALIASES
+        .iter()
+        .find(|(_, alias)| alias.as_bytes() == ty)
+        .map_or(ty, |(uti, _)| uti.as_bytes().to_vec())
+}
+
+fn item_utis(entries: &[Entry]) -> Vec<Vec<u8>> {
+    let mut types: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.ty != LEGACY_STRING.as_bytes())
+        .map(|entry| entry.ty.clone())
+        .collect();
+    if !types.iter().any(|ty| ty == STRING.as_bytes()) && plain_text(entries).is_some() {
+        types.push(STRING.as_bytes().to_vec());
+    }
+    types
+}
+
+fn board_types(entries: &[Entry]) -> Vec<Vec<u8>> {
+    let mut types = Vec::new();
+    for ty in item_utis(entries) {
+        let alias = TEXT_ALIASES.iter().find(|(uti, _)| uti.as_bytes() == ty);
+        types.push(ty);
+        if let Some((_, name)) = alias {
+            types.push(name.as_bytes().to_vec());
+        }
+    }
+    types
+}
+
+pub(crate) type Promise = (Vec<u8>, (usize, usize));
 
 #[derive(Default)]
 struct Entry {
@@ -45,6 +205,8 @@ struct Board {
     entries: Vec<Entry>,
     /// Every later item `-writeObjects:` wrote.
     more_items: Vec<Vec<Entry>>,
+    desktop_text: Option<Vec<u8>>,
+    promises: Vec<Promise>,
 }
 
 #[derive(Default)]
@@ -72,6 +234,8 @@ fn make_board() -> Board {
         change_count: 0,
         entries: Vec::new(),
         more_items: Vec::new(),
+        desktop_text: None,
+        promises: Vec::new(),
     }
 }
 
@@ -97,20 +261,73 @@ fn sync_system_text(board: &mut Board) {
     let Some(text) = sdl3::clipboard::text() else {
         return;
     };
-    let existing = board
-        .entries
-        .iter()
-        .find(|entry| entry.ty == STRING.as_bytes())
-        .and_then(|entry| entry.data.as_ref());
-    if existing == Some(&text) {
+    if board.desktop_text.as_ref() == Some(&text) {
         return;
     }
-    let entry = entry_mut(board, STRING.as_bytes());
+    clear(board);
+    board.entries.push(Entry {
+        ty: STRING.as_bytes().to_vec(),
+        data: Some(text.clone()),
+        property_list: 0,
+    });
+    board.desktop_text = Some(text);
+}
+
+fn push_system_text(board: &mut Board, text: &[u8]) {
+    let took_text = sdl3::clipboard::set_text(text) && !text.is_empty();
+    board.desktop_text = if took_text {
+        Some(text.to_vec())
+    } else {
+        sdl3::clipboard::text()
+    };
+}
+
+fn board_for_update(all: &mut Boards, receiver: Id) -> Option<&mut Board> {
+    let general = is_general(all, receiver);
+    let board = board_mut(all, receiver)?;
+    if general {
+        sync_system_text(board);
+    }
+    Some(board)
+}
+
+fn write_entry(receiver: Id, ty: &[u8], bytes: Vec<u8>) -> bool {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    let Some(board) = board_for_update(&mut all, receiver) else {
+        return false;
+    };
+    let entry = entry_mut(board, ty);
     objc::arc::release(entry.property_list as Id);
     entry.property_list = 0;
-    entry.data = Some(text);
-    board.more_items.clear();
-    board.change_count += 1;
+    entry.data = Some(bytes);
+    let outstanding = board.promises.len();
+    board.promises.retain(|(promised, _)| promised != ty);
+    let fulfils = board.promises.len() != outstanding;
+    if !fulfils {
+        board.more_items.clear();
+        board.change_count += 1;
+    }
+    let system_text =
+        (general && is_text(ty)).then(|| plain_text(&board.entries).unwrap_or_default());
+    if let Some(text) = system_text
+        && !(fulfils && board.desktop_text.as_ref() == Some(&text))
+    {
+        push_system_text(board, &text);
+    }
+    true
+}
+
+fn clear_board(receiver: Id) -> isize {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
+    board_mut(&mut all, receiver).map_or(0, |board| {
+        let count = clear(board);
+        if general {
+            push_system_text(board, b"");
+        }
+        count
+    })
 }
 
 /// The current plain text from the desktop-backed general pasteboard.
@@ -123,11 +340,7 @@ pub(crate) fn general_text() -> Option<Vec<u8>> {
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     let board = board_mut(&mut all, receiver)?;
     sync_system_text(board);
-    board
-        .entries
-        .iter()
-        .find(|entry| entry.ty == STRING.as_bytes())
-        .and_then(|entry| entry.data.clone())
+    plain_text(&board.entries)
 }
 
 const HTML: &str = "public.html";
@@ -179,7 +392,27 @@ pub(crate) fn flavors(name: &[u8]) -> Vec<Vec<u8>> {
     if general {
         sync_system_text(board);
     }
-    board.entries.iter().map(|entry| entry.ty.clone()).collect()
+    listed_flavors(&board.entries, &board.promises)
+}
+
+pub(crate) fn flavor_source(name: &[u8], ty: &[u8]) -> Option<FlavorSource> {
+    let general = name == CLIPBOARD;
+    let receiver = named(name);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let board = board_mut(&mut all, receiver)?;
+    if general {
+        sync_system_text(board);
+    }
+    if board.promises.iter().any(|(promised, _)| promised == ty) {
+        return Some(FlavorSource::Promised);
+    }
+    if board.entries.iter().any(|entry| entry.ty == ty) {
+        return Some(FlavorSource::Stored);
+    }
+    if !TEXT_CONVERSIONS.iter().any(|name| name.as_bytes() == ty) {
+        return None;
+    }
+    text_conversion(&board.entries, &board.promises)
 }
 
 /// One flavour's bytes, or `None` for a flavour the board does not hold.
@@ -191,44 +424,76 @@ pub(crate) fn flavor_data(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> {
     if general {
         sync_system_text(board);
     }
-    board
-        .entries
-        .iter()
-        .find(|entry| entry.ty == ty)
-        .and_then(|entry| entry.data.clone())
+    read_flavor(&board.entries, ty)
 }
 
 /// Write one flavour, replacing whatever that flavour held.
 pub(crate) fn put_flavor(name: &[u8], ty: &[u8], bytes: Vec<u8>) {
-    let general = name == CLIPBOARD;
+    write_entry(named(name), ty, bytes);
+}
+
+pub(crate) fn promise_flavor(name: &[u8], ty: &[u8], promiser: (usize, usize)) {
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return;
     };
     let entry = entry_mut(board, ty);
     objc::arc::release(entry.property_list as Id);
     entry.property_list = 0;
-    entry.data = Some(bytes.clone());
+    entry.data = None;
+    board.promises.retain(|(promised, _)| promised != ty);
+    board.promises.push((ty.to_vec(), promiser));
     board.more_items.clear();
     board.change_count += 1;
-    // Out to the desktop as well, so another application can paste it - the same
-    // thing `-setData:forType:` does for the same board and the same flavour.
-    if general && ty == STRING.as_bytes() {
-        let _ = sdl3::clipboard::set_text(&bytes);
-    }
 }
 
-/// Empty a named board, and return its new change count.
-pub(crate) fn clear_named(name: &[u8]) -> isize {
+pub(crate) fn promise_for(name: &[u8], ty: &[u8]) -> Option<Promise> {
     let general = name == CLIPBOARD;
     let receiver = named(name);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
+    let board = board_mut(&mut all, receiver)?;
     if general {
-        let _ = sdl3::clipboard::set_text(b"");
+        sync_system_text(board);
     }
-    count
+    let translates = is_text(ty) && plain_text(&board.entries).is_none();
+    let promises = &board.promises;
+    promises
+        .iter()
+        .find(|(promised, _)| promised == ty)
+        .or_else(|| {
+            promises
+                .iter()
+                .find(|(promised, _)| translates && is_text(promised))
+        })
+        .cloned()
+}
+
+pub(crate) fn promises() -> Vec<Promise> {
+    let all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    all.boards
+        .iter()
+        .flat_map(|(_, board)| board.promises.iter().cloned())
+        .collect()
+}
+
+pub(crate) fn withdraw_promises(owner: usize) {
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, board) in &mut all.boards {
+        board.promises.retain(|(_, (handle, _))| *handle != owner);
+    }
+}
+
+pub(crate) fn drop_promise(name: &[u8], promise: &Promise) {
+    let receiver = named(name);
+    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(board) = board_mut(&mut all, receiver) {
+        board.promises.retain(|pending| pending != promise);
+    }
+}
+
+pub(crate) fn clear_named(name: &[u8]) -> isize {
+    clear_board(named(name))
 }
 
 /// A named board's change count, after taking in anything the desktop changed.
@@ -254,6 +519,14 @@ fn named(name: &[u8]) -> Id {
     let object = board.object as Id;
     all.boards.push((name.to_vec(), board));
     object
+}
+
+fn canonical_name(name: &[u8]) -> &[u8] {
+    if name == CLIPBOARD_NAME.as_bytes() {
+        GENERAL.as_bytes()
+    } else {
+        name
+    }
 }
 
 fn type_bytes(object: Id) -> Vec<u8> {
@@ -292,7 +565,7 @@ unsafe extern "C" fn general_pasteboard(_class: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn pasteboard_with_name(_class: Id, _sel: Sel, name: Id) -> Id {
-    named(&type_bytes(name))
+    named(canonical_name(&type_bytes(name)))
 }
 
 unsafe extern "C" fn pasteboard_with_unique_name(_class: Id, _sel: Sel) -> Id {
@@ -306,7 +579,7 @@ unsafe extern "C" fn pasteboard_with_unique_name(_class: Id, _sel: Sel) -> Id {
 
 /// `-initWithName:` joins the same named-board registry as the factory.
 unsafe extern "C" fn init_with_name(receiver: Id, _sel: Sel, name: Id) -> Id {
-    let board = named(&type_bytes(name));
+    let board = named(canonical_name(&type_bytes(name)));
     // The object `alloc` made is only a shell; the registered board is the
     // object's identity.  Give the initializer's caller its owning reference.
     objc::arc::release(receiver);
@@ -315,6 +588,7 @@ unsafe extern "C" fn init_with_name(receiver: Id, _sel: Sel, name: Id) -> Id {
 
 unsafe extern "C" fn remove_pasteboard_with_name(_class: Id, _sel: Sel, name: Id) {
     let name = type_bytes(name);
+    let name = canonical_name(&name);
     if name == GENERAL.as_bytes() {
         return;
     }
@@ -346,7 +620,7 @@ unsafe extern "C" fn types(receiver: Id, _sel: Sel) -> Id {
         sync_system_text(board);
     }
     let values: Vec<Vec<u8>> = board_mut(&mut all, receiver)
-        .map(|board| board.entries.iter().map(|entry| entry.ty.clone()).collect())
+        .map(|board| board_types(&board.entries))
         .unwrap_or_default();
     strings(values)
 }
@@ -366,19 +640,14 @@ unsafe extern "C" fn change_count(receiver: Id, _sel: Sel) -> isize {
 
 fn clear(board: &mut Board) -> isize {
     board.entries.clear();
+    board.promises.clear();
     board.more_items.clear();
     board.change_count += 1;
     board.change_count
 }
 
 unsafe extern "C" fn clear_contents(receiver: Id, _sel: Sel) -> isize {
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let count = board_mut(&mut all, receiver).map_or(0, clear);
-    if general {
-        let _ = sdl3::clipboard::set_text(b"");
-    }
-    count
+    clear_board(receiver)
 }
 
 unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -> isize {
@@ -387,17 +656,21 @@ unsafe extern "C" fn declare_types(receiver: Id, _sel: Sel, types: Id, _owner: I
             array
                 .values
                 .iter()
-                .map(|value| type_bytes(*value as Id))
+                .map(|value| board_uti(*value as Id))
                 .collect::<Vec<Vec<u8>>>()
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
     let Some(board) = board_mut(&mut all, receiver) else {
         return 0;
     };
     clear(board);
     for ty in requested {
         entry_mut(board, &ty);
+    }
+    if general {
+        push_system_text(board, b"");
     }
     board.change_count
 }
@@ -408,12 +681,12 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
             array
                 .values
                 .iter()
-                .map(|value| type_bytes(*value as Id))
+                .map(|value| board_uti(*value as Id))
                 .collect::<Vec<Vec<u8>>>()
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     for ty in requested {
@@ -424,38 +697,22 @@ unsafe extern "C" fn add_types(receiver: Id, _sel: Sel, types: Id, _owner: Id) -
 }
 
 unsafe extern "C" fn set_data(receiver: Id, _sel: Sel, data: Id, ty: Id) -> u8 {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let data = unsafe { collections::data(data as CFTypeRef) }.map(|bytes| bytes.clone());
     let Some(data) = data else { return 0 };
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| data.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(data);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    write_entry(receiver, &ty, data) as u8
 }
 
 unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
     {
         sync_system_text(board);
     }
-    let Some(data) = board_mut(&mut all, receiver)
-        .and_then(|board| board.entries.iter().find(|entry| entry.ty == ty))
-        .and_then(|entry| entry.data.clone())
+    let Some(data) =
+        board_mut(&mut all, receiver).and_then(|board| read_flavor(&board.entries, &ty))
     else {
         return std::ptr::null_mut();
     };
@@ -464,41 +721,24 @@ unsafe extern "C" fn data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
 }
 
 unsafe extern "C" fn set_string(receiver: Id, _sel: Sel, string: Id, ty: Id) -> u8 {
-    let value = type_bytes(string);
-    let ty = type_bytes(ty);
-    let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let general = is_general(&all, receiver);
-    let system_text = (general && ty == STRING.as_bytes()).then(|| value.clone());
-    let Some(board) = board_mut(&mut all, receiver) else {
-        return 0;
-    };
-    let entry = entry_mut(board, &ty);
-    objc::arc::release(entry.property_list as Id);
-    entry.property_list = 0;
-    entry.data = Some(value);
-    board.more_items.clear();
-    board.change_count += 1;
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
-    }
-    1
+    let ty = board_uti(ty);
+    write_entry(receiver, &ty, string_bytes(&ty, string)) as u8
 }
 
 unsafe extern "C" fn string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
     if is_general(&all, receiver)
         && let Some(board) = board_mut(&mut all, receiver)
     {
         sync_system_text(board);
     }
-    let Some(value) = board_mut(&mut all, receiver)
-        .and_then(|board| board.entries.iter().find(|entry| entry.ty == ty))
-        .and_then(|entry| entry.data.clone())
+    let Some(string) = board_mut(&mut all, receiver)
+        .and_then(|board| read_flavor(&board.entries, &ty))
+        .and_then(|bytes| text_string(&ty, &bytes))
     else {
         return std::ptr::null_mut();
     };
-    let string = corefoundation::string::from_bytes(&value, false);
     // SAFETY: a new string object.
     unsafe { api::CFAutorelease(string) as Id }
 }
@@ -507,23 +747,29 @@ unsafe extern "C" fn set_property_list(receiver: Id, _sel: Sel, value: Id, ty: I
     if value.is_null() {
         return 0;
     }
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(board) = board_mut(&mut all, receiver) else {
+    let Some(board) = board_for_update(&mut all, receiver) else {
         return 0;
     };
     let entry = entry_mut(board, &ty);
     objc::arc::release(entry.property_list as Id);
     entry.property_list = objc::arc::retain(value) as usize;
     entry.data = None;
+    board.promises.retain(|(promised, _)| *promised != ty);
     board.more_items.clear();
     board.change_count += 1;
     1
 }
 
 unsafe extern "C" fn property_list_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let ty = type_bytes(ty);
+    let ty = board_uti(ty);
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    if is_general(&all, receiver)
+        && let Some(board) = board_mut(&mut all, receiver)
+    {
+        sync_system_text(board);
+    }
     board_mut(&mut all, receiver)
         .and_then(|board| board.entries.iter().find(|entry| entry.ty == ty))
         .map_or(std::ptr::null_mut(), |entry| {
@@ -544,13 +790,15 @@ unsafe extern "C" fn available_type_from_array(receiver: Id, _sel: Sel, types: I
         })
         .unwrap_or_default();
     let mut all = boards().lock().unwrap_or_else(|e| e.into_inner());
+    let general = is_general(&all, receiver);
     let Some(board) = board_mut(&mut all, receiver) else {
         return std::ptr::null_mut();
     };
-    let Some(ty) = requested
-        .into_iter()
-        .find(|ty| board.entries.iter().any(|entry| entry.ty == *ty))
-    else {
+    if general {
+        sync_system_text(board);
+    }
+    let listed = board_types(&board.entries);
+    let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
     let result = corefoundation::string::from_bytes(&ty, false);
@@ -607,11 +855,6 @@ fn written_item(object: Id) -> Option<Vec<Entry>> {
     Some(unsafe { item.own.as_ref() }.cloned().unwrap_or_default())
 }
 
-/// `-writeObjects:` for strings and `NSPasteboardItem`s, each one item.
-///
-/// Other objects need an `NSPasteboardWriting` implementation; returning `NO`
-/// for one is the API's ordinary way to say it cannot be written, rather than
-/// claiming success and losing its contents.
 unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     let Some(objects) = (unsafe { collections::array(objects as CFTypeRef) }) else {
         return 0;
@@ -636,22 +879,15 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
     board.entries = items.remove(0);
     board.more_items = items;
     let change_count = board.change_count;
-    let system_text = general.then(|| {
-        board
-            .entries
-            .iter()
-            .find(|entry| entry.ty == STRING.as_bytes())
-            .and_then(|entry| entry.data.clone())
-            .unwrap_or_default()
-    });
+    let system_text = general.then(|| plain_text(&board.entries).unwrap_or_default());
+    if let Some(text) = system_text {
+        push_system_text(board, &text);
+    }
     drop(all);
     for (index, object) in objects.into_iter().enumerate() {
         if is_item(object) {
             bind_item(object, receiver, change_count, index);
         }
-    }
-    if let Some(text) = system_text {
-        let _ = sdl3::clipboard::set_text(&text);
     }
     1
 }
@@ -660,12 +896,7 @@ unsafe extern "C" fn write_objects(receiver: Id, _sel: Sel, objects: Id) -> u8 {
 fn item_strings(board: &Board) -> Vec<Vec<u8>> {
     std::iter::once(&board.entries)
         .chain(&board.more_items)
-        .filter_map(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.ty == STRING.as_bytes())
-                .and_then(|entry| entry.data.clone())
-        })
+        .filter_map(|entries| plain_text(entries))
         .collect()
 }
 
@@ -868,7 +1099,8 @@ unsafe extern "C" fn item_set_string(receiver: Id, _sel: Sel, string: Id, ty: Id
     if string.is_null() {
         return 0;
     }
-    set_item_flavor(receiver, ty, Some(type_bytes(string)), std::ptr::null_mut())
+    let bytes = string_bytes(&type_bytes(ty), string);
+    set_item_flavor(receiver, ty, Some(bytes), std::ptr::null_mut())
 }
 
 unsafe extern "C" fn item_set_property_list(receiver: Id, _sel: Sel, value: Id, ty: Id) -> u8 {
@@ -879,23 +1111,15 @@ unsafe extern "C" fn item_set_property_list(receiver: Id, _sel: Sel, value: Id, 
 }
 
 unsafe extern "C" fn item_types(receiver: Id, _sel: Sel) -> Id {
-    strings(
-        current_flavors(receiver)
-            .iter()
-            .map(|entry| entry.ty.clone()),
-    )
+    strings(item_utis(&current_flavors(receiver)))
 }
 
-fn item_data(receiver: Id, ty: Id) -> Option<Vec<u8>> {
-    let ty = type_bytes(ty);
-    current_flavors(receiver)
-        .iter()
-        .find(|entry| entry.ty == ty)
-        .and_then(|entry| entry.data.clone())
+fn item_data(receiver: Id, ty: &[u8]) -> Option<Vec<u8>> {
+    read_flavor(&current_flavors(receiver), ty)
 }
 
 unsafe extern "C" fn item_data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let Some(data) = item_data(receiver, ty) else {
+    let Some(data) = item_data(receiver, &type_bytes(ty)) else {
         return std::ptr::null_mut();
     };
     // SAFETY: a new data object.
@@ -903,10 +1127,10 @@ unsafe extern "C" fn item_data_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
 }
 
 unsafe extern "C" fn item_string_for_type(receiver: Id, _sel: Sel, ty: Id) -> Id {
-    let Some(value) = item_data(receiver, ty) else {
+    let ty = type_bytes(ty);
+    let Some(string) = item_data(receiver, &ty).and_then(|bytes| text_string(&ty, &bytes)) else {
         return std::ptr::null_mut();
     };
-    let string = corefoundation::string::from_bytes(&value, false);
     // SAFETY: a new string object.
     unsafe { api::CFAutorelease(string) as Id }
 }
@@ -932,11 +1156,8 @@ unsafe extern "C" fn item_available_type_from_array(receiver: Id, _sel: Sel, typ
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let flavors = current_flavors(receiver);
-    let Some(ty) = requested
-        .into_iter()
-        .find(|ty| flavors.iter().any(|entry| entry.ty == *ty))
-    else {
+    let listed = item_utis(&current_flavors(receiver));
+    let Some(ty) = requested.into_iter().find(|ty| listed.contains(ty)) else {
         return std::ptr::null_mut();
     };
     let result = corefoundation::string::from_bytes(&ty, false);
@@ -1047,6 +1268,162 @@ mod tests {
         );
     }
 
+    fn desktop_backed_general_board() -> Option<Id> {
+        crate::bootstrap();
+        if !sdl3::may_pump() || !sdl3::video::init_video() {
+            return None;
+        }
+        Some(unsafe {
+            general_pasteboard(std::ptr::null_mut(), objc::sel::get("generalPasteboard"))
+        })
+    }
+
+    #[test]
+    fn older_desktop_text_does_not_erase_a_new_local_flavour() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(_board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let markup = b"<b>new</b>".to_vec();
+        put_flavor(CLIPBOARD, HTML.as_bytes(), markup.clone());
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), Some(markup));
+        assert!(sdl3::clipboard::set_text(b"later"));
+        assert_eq!(flavor_data(CLIPBOARD, HTML.as_bytes()), None);
+    }
+
+    #[test]
+    fn a_property_list_survives_an_earlier_desktop_copy() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        let ty = foundation::string::from_str("custom");
+        let value = foundation::string::from_str("new");
+        unsafe {
+            assert_eq!(
+                set_property_list(board, objc::sel::get("setPropertyList:forType:"), value, ty),
+                1
+            );
+            assert_eq!(
+                property_list_for_type(board, objc::sel::get("propertyListForType:"), ty),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn a_promise_survives_an_earlier_desktop_copy() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        if desktop_backed_general_board().is_none() {
+            return;
+        }
+        assert!(sdl3::clipboard::set_text(b"earlier"));
+        promise_flavor(CLIPBOARD, HTML.as_bytes(), (1, 1));
+        assert!(promise_for(CLIPBOARD, HTML.as_bytes()).is_some());
+    }
+
+    #[test]
+    fn a_copy_made_elsewhere_replaces_every_flavour() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        let html = corefoundation::string::from_bytes(HTML.as_bytes(), false) as Id;
+        let markup = collections::new_data(b"<b>ours</b>".to_vec()) as Id;
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false) as Id;
+        unsafe {
+            clear_contents(board, objc::sel::get("clearContents"));
+            set_data(board, objc::sel::get("setData:forType:"), markup, html);
+            assert!(sdl3::clipboard::set_text(b"theirs"));
+            let read = string_for_type(board, objc::sel::get("stringForType:"), ty);
+            assert_eq!(foundation::string::bytes(read), b"theirs");
+            assert!(data_for_type(board, objc::sel::get("dataForType:"), html).is_null());
+        }
+    }
+
+    #[test]
+    fn the_available_type_is_that_of_a_copy_made_elsewhere() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        let [html, text] =
+            [HTML, STRING].map(|ty| corefoundation::string::from_bytes(ty.as_bytes(), false));
+        let types = collections::new_array(&[html, text], Policy::from_type_callbacks(), false);
+        let markup = collections::new_data(b"<b>ours</b>".to_vec()) as Id;
+        unsafe {
+            set_data(
+                board,
+                objc::sel::get("setData:forType:"),
+                markup,
+                html as Id,
+            );
+            assert!(sdl3::clipboard::set_text(b"theirs"));
+            let available = objc::sel::get("availableTypeFromArray:");
+            let found = available_type_from_array(board, available, types as Id);
+            assert_eq!(foundation::string::bytes(found), STRING.as_bytes());
+        }
+    }
+
+    #[test]
+    fn text_the_desktop_refuses_stays_on_the_board() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"older copy elsewhere"));
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false) as Id;
+        let text = corefoundation::string::from_bytes(b"one\0two", false) as Id;
+        unsafe {
+            assert_eq!(
+                set_string(board, objc::sel::get("setString:forType:"), text, ty),
+                1
+            );
+            assert_eq!(
+                sdl3::clipboard::text().as_deref(),
+                Some(&b"older copy elsewhere"[..])
+            );
+            let read = string_for_type(board, objc::sel::get("stringForType:"), ty);
+            assert_eq!(foundation::string::bytes(read), b"one\0two");
+        }
+    }
+
+    #[test]
+    fn declaring_types_empties_the_desktop_clipboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        assert!(sdl3::clipboard::set_text(b"copied elsewhere"));
+        let ty = corefoundation::string::from_bytes(STRING.as_bytes(), false);
+        let types = collections::new_array(&[ty], Policy::from_type_callbacks(), false) as Id;
+        unsafe {
+            declare_types(
+                board,
+                objc::sel::get("declareTypes:owner:"),
+                types,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sdl3::clipboard::has_text(), Some(false));
+    }
+
     #[test]
     fn general_pasteboard_keeps_string_data_and_type_order() {
         if !sdl3::isolated::run_here_with_dummy_video() {
@@ -1066,11 +1443,235 @@ mod tests {
         assert_eq!(unsafe { foundation::string::bytes(read) }, b"paste me");
         let types = unsafe { types(board, objc::sel::get("types")) };
         let array = unsafe { collections::array(types as CFTypeRef) }.expect("array");
-        assert_eq!(array.values.len(), 1);
+        let listed: Vec<Vec<u8>> = array
+            .values
+            .iter()
+            .map(|ty| type_bytes(*ty as Id))
+            .collect();
         assert_eq!(
-            unsafe { foundation::string::bytes(array.values[0] as Id) },
+            listed,
+            [STRING, LEGACY_STRING].map(|ty| ty.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn utf8_offers_the_legacy_board_type_but_no_synthetic_utf16() {
+        crate::bootstrap();
+        let board = named(b"pasteboard-utf8-choices");
+        let selection = |choices: &[&str]| {
+            let types = strings(choices.iter().map(|ty| ty.as_bytes().to_vec()));
+            let found = unsafe {
+                available_type_from_array(board, objc::sel::get("availableTypeFromArray:"), types)
+            };
+            type_bytes(found)
+        };
+        let ty = corefoundation::string::from_bytes(LEGACY_STRING.as_bytes(), false) as Id;
+        let text = corefoundation::string::from_bytes(b"Hi", false) as Id;
+        assert_eq!(
+            unsafe { set_string(board, objc::sel::get("setString:forType:"), text, ty) },
+            1
+        );
+        assert_eq!(flavors(b"pasteboard-utf8-choices")[0], STRING.as_bytes());
+        assert_eq!(
+            selection(&[UTF16_STRING, UTF16_EXTERNAL_STRING, STRING]),
             STRING.as_bytes()
         );
+        assert_eq!(selection(&[LEGACY_STRING]), LEGACY_STRING.as_bytes());
+    }
+
+    #[test]
+    fn items_list_stored_utf16_and_its_utf8_translation_without_board_aliases() {
+        for ty in [UTF16_STRING, UTF16_EXTERNAL_STRING] {
+            let entry = Entry {
+                ty: ty.as_bytes().to_vec(),
+                data: encode_text(ty.as_bytes(), b"Hi"),
+                ..Entry::default()
+            };
+            assert_eq!(item_utis(&[entry]), [ty.as_bytes(), STRING.as_bytes()]);
+        }
+    }
+
+    #[test]
+    fn unmarked_external_utf16_is_big_endian_and_plain_utf16_is_native() {
+        let external = UTF16_EXTERNAL_STRING.as_bytes();
+        assert_eq!(decode_text(external, &[0, b'H', 0, b'i']).unwrap(), b"Hi");
+        let native: Vec<u8> = "Hi".encode_utf16().flat_map(u16::to_ne_bytes).collect();
+        assert_eq!(
+            decode_text(UTF16_STRING.as_bytes(), &native).unwrap(),
+            b"Hi"
+        );
+        let little_endian = [&BYTE_ORDER_MARK.to_le_bytes()[..], &[b'H', 0, b'i', 0]].concat();
+        assert_eq!(decode_text(external, &little_endian).unwrap(), b"Hi");
+    }
+
+    #[test]
+    fn malformed_utf16_is_no_text() {
+        let utf16 = UTF16_STRING.as_bytes();
+        assert_eq!(decode_text(utf16, &[b'H', 0, b'i']), None);
+        let lone_surrogate = 0xD800u16.to_ne_bytes();
+        assert_eq!(decode_text(utf16, &lone_surrogate), None);
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_lists_no_translations() {
+        let entry = Entry {
+            ty: STRING.as_bytes().to_vec(),
+            data: Some(vec![0xFF]),
+            property_list: 0,
+        };
+        assert_eq!(listed_flavors(&[entry], &[]), [STRING.as_bytes()]);
+    }
+
+    #[test]
+    fn text_flavours_translate_into_one_another() {
+        crate::bootstrap();
+        let name = b"pasteboard-utf16";
+        let board = named(name);
+        let flavor = |ty: &str| corefoundation::string::from_bytes(ty.as_bytes(), false) as Id;
+        let text = "h\u{e9}llo";
+        let set = objc::sel::get("setString:forType:");
+        let read = objc::sel::get("stringForType:");
+        unsafe {
+            assert_eq!(
+                set_string(board, set, flavor(text), flavor(UTF16_STRING)),
+                1
+            );
+            for ty in TEXT_FLAVORS {
+                let string = string_for_type(board, read, flavor(ty));
+                assert_eq!(foundation::string::bytes(string), text.as_bytes(), "{ty}");
+            }
+        }
+        let marked: Vec<u8> = std::iter::once(BYTE_ORDER_MARK)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        assert_eq!(
+            flavor_data(name, UTF16_EXTERNAL_STRING.as_bytes()),
+            Some(marked)
+        );
+    }
+
+    #[test]
+    fn a_utf16_flavour_keeps_an_unpaired_surrogate() {
+        crate::bootstrap();
+        let board = named(b"pasteboard-utf16-surrogate");
+        let ty = corefoundation::string::from_bytes(UTF16_STRING.as_bytes(), false) as Id;
+        let units = [u16::from(b'a'), 0xD800];
+        let text = corefoundation::string::from_utf16(&units) as Id;
+        unsafe {
+            assert_eq!(
+                set_string(board, objc::sel::get("setString:forType:"), text, ty),
+                1
+            );
+            let read = string_for_type(board, objc::sel::get("stringForType:"), ty);
+            assert_eq!(foundation::string::utf16(read), units);
+        }
+    }
+
+    #[test]
+    fn an_items_utf16_string_reads_back_as_plain_text() {
+        crate::bootstrap();
+        let board = named(b"pasteboard-utf16-item");
+        let flavor = |ty: &str| corefoundation::string::from_bytes(ty.as_bytes(), false);
+        let item = objc::object::create_instance(item_class(), 0);
+        let text = corefoundation::string::from_bytes("caf\u{e9}".as_bytes(), false) as Id;
+        let objects =
+            collections::new_array(&[item as CFTypeRef], Policy::from_type_callbacks(), false);
+        let plain = collections::new_array(&[flavor(STRING)], Policy::from_type_callbacks(), false);
+        let string_class = objc::class::ptr(objc::class::lookup(c"NSString").expect("NSString"));
+        let classes = collections::new_array(
+            &[string_class as CFTypeRef],
+            Policy::from_type_callbacks(),
+            false,
+        );
+        unsafe {
+            let set = objc::sel::get("setString:forType:");
+            assert_eq!(
+                item_set_string(item, set, text, flavor(UTF16_STRING) as Id),
+                1
+            );
+            let write = objc::sel::get("writeObjects:");
+            assert_eq!(write_objects(board, write, objects as Id), 1);
+            let available = objc::sel::get("availableTypeFromArray:");
+            let found = item_available_type_from_array(item, available, plain as Id);
+            assert_eq!(foundation::string::bytes(found), STRING.as_bytes());
+            assert_eq!(item_string(item).as_deref(), Some("caf\u{e9}".as_bytes()));
+            let read = objc::sel::get("readObjectsForClasses:options:");
+            let read = read_objects(board, read, classes as Id, std::ptr::null_mut());
+            let read = collections::array(read as CFTypeRef).expect("array");
+            assert_eq!(
+                foundation::string::bytes(read.values[0] as Id),
+                "caf\u{e9}".as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_text_on_the_general_board_reaches_the_desktop() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(board) = desktop_backed_general_board() else {
+            return;
+        };
+        let ty = corefoundation::string::from_bytes(UTF16_STRING.as_bytes(), false) as Id;
+        let utf16: Vec<u8> = "from utf16"
+            .encode_utf16()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let data = collections::new_data(utf16) as Id;
+        unsafe {
+            clear_contents(board, objc::sel::get("clearContents"));
+            set_data(board, objc::sel::get("setData:forType:"), data, ty);
+        }
+        assert_eq!(sdl3::clipboard::text().as_deref(), Some(&b"from utf16"[..]));
+    }
+
+    #[test]
+    fn studio_can_paste_external_text_without_a_prior_clipboard_poll() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let Some(general) = desktop_backed_general_board() else {
+            assert!(std::env::var_os("REQUIRE_SDL_CLIPBOARD").is_none());
+            return;
+        };
+        let name = corefoundation::string::from_bytes(CLIPBOARD_NAME.as_bytes(), false);
+        let board = unsafe {
+            pasteboard_with_name(
+                std::ptr::null_mut(),
+                objc::sel::get("pasteboardWithName:"),
+                name as Id,
+            )
+        };
+        assert_eq!(board, general);
+        for text in ["print('ciao')", "local x = '🌙'\nprint(x)"] {
+            assert!(sdl3::clipboard::set_text(text.as_bytes()));
+            let choices = strings([LEGACY_STRING.as_bytes().to_vec()]);
+            let ty = unsafe {
+                available_type_from_array(board, objc::sel::get("availableTypeFromArray:"), choices)
+            };
+            assert!(!ty.is_null());
+            let read = unsafe { string_for_type(board, objc::sel::get("stringForType:"), ty) };
+            assert_eq!(unsafe { foundation::string::bytes(read) }, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn carbon_clipboard_name_resolves_to_the_general_pasteboard() {
+        crate::bootstrap();
+        let carbon_name = corefoundation::string::from_bytes(CLIPBOARD_NAME.as_bytes(), false);
+        let (general, named_general) = unsafe {
+            (
+                general_pasteboard(std::ptr::null_mut(), objc::sel::get("generalPasteboard")),
+                pasteboard_with_name(
+                    std::ptr::null_mut(),
+                    objc::sel::get("pasteboardWithName:"),
+                    carbon_name as Id,
+                ),
+            )
+        };
+        assert_eq!(general, named_general);
     }
 
     #[test]

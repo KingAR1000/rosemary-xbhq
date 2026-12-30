@@ -198,10 +198,18 @@ jobs:
           cmake --install sdl-build --strip
           echo "PKG_CONFIG_PATH=$RUNNER_TEMP/sdl/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      - name: Test Studio clipboard and player input
+        run: |
+          rustup toolchain install stable --profile minimal
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/sdl/lib"
+          export REQUIRE_SDL_CLIPBOARD=1 SDL_VIDEO_DRIVER=dummy
+          cargo +stable test --release --locked -p appkit --lib -- \
+            pasteboard text_overlay_can_disable game_chat_ends exposed_viewport \
+            a_warp_echo_is_taken_once a_release_in_its_press_batch --test-threads=1
+
       # The library path makes dlopen find the bundled SDL3.
       - name: Build
         run: |
-          rustup toolchain install stable --profile minimal
           cargo +stable rustc --locked --release --package rosemary --bin rosemary -- \
             -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib'
 

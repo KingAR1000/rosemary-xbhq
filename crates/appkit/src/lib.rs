@@ -183,6 +183,7 @@ pub fn bootstrap() {
         darwin::idle::on_idle(opengl::going_idle);
         responder::install();
         pasteboard::install();
+        pasteboard_manager::install();
         nsevent::install();
         monitor::install();
         status::install();
@@ -733,11 +734,8 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     ("_NSDeviceSize", "NSDeviceSize"),
     ("_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode"),
-    // The pasteboard's plain-text type, under both its spellings: the modern one
-    // is a uniform type identifier and the deprecated one is not, and a program
-    // that writes with one and reads with the other has to name the same type.
     ("_NSPasteboardTypeString", "public.utf8-plain-text"),
-    ("_NSStringPboardType", "public.utf8-plain-text"),
+    ("_NSStringPboardType", "NSStringPboardType"),
     ("_NSPasteboardTypeColor", "com.apple.cocoa.pasteboard.color"),
     ("_NSPasteboardTypeFileURL", "public.file-url"),
     (
