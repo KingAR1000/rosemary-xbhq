@@ -51,6 +51,7 @@ struct StatusItem {
     icon_from: usize,
     /// Distinguishes this item's entries in the tray click queue.
     serial: u32,
+    suppress_tray: bool,
 }
 
 pub const ITEM_INSTANCE_SIZE: usize = size_of::<StatusItem>();
@@ -192,6 +193,11 @@ fn lay_out() {
     }
 }
 
+fn suppress_tray(executable: &std::path::Path, preference: Option<&std::ffi::OsStr>) -> bool {
+    executable.ends_with("RobloxMenuBar.app/Contents/MacOS/RobloxMenuBar")
+        && preference != Some(std::ffi::OsStr::new("1"))
+}
+
 /// `-statusItemWithLength:`: a new item at the left of the others.
 unsafe extern "C" fn status_item_with_length(_receiver: Id, _sel: Sel, length: CGFloat) -> Id {
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -199,6 +205,12 @@ unsafe extern "C" fn status_item_with_length(_receiver: Id, _sel: Sel, length: C
     let item = item_of(object);
     item.length = length;
     item.visible = 1;
+    item.suppress_tray = foundation::bundle::main().is_some_and(|bundle| {
+        suppress_tray(
+            &bundle.executable,
+            std::env::var_os("ROSEMARY_ROBLOX_MENUBAR_TRAY").as_deref(),
+        )
+    });
     item.serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let frame = NSRect {
@@ -553,7 +565,7 @@ fn say_no_tray() {
 /// Without a notification area, rendering the icon and trying to load the
 /// tray libraries on every turn of the event pump can keep an idle app busy.
 fn creation_due(item: &mut StatusItem, now: f64) -> bool {
-    if now < item.retry_at {
+    if item.suppress_tray || now < item.retry_at {
         return false;
     }
     item.retry_at = now + TRAY_RETRY_SECONDS;
@@ -712,6 +724,39 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_roblox_menu_bar_helper_skips_the_desktop_tray() {
+        use std::path::Path;
+        let helper = Path::new(
+            "/Applications/Roblox.app/Contents/Helpers/RobloxMenuBar.app/Contents/MacOS/RobloxMenuBar",
+        );
+        assert!(suppress_tray(helper, None));
+        assert!(suppress_tray(helper, Some("0".as_ref())));
+        assert!(!suppress_tray(helper, Some("1".as_ref())));
+        for path in [
+            "Roblox.app/Contents/MacOS/RobloxPlayer",
+            "RobloxStudio.app/Contents/MacOS/RobloxStudio",
+            "Other.app/Contents/MacOS/RobloxMenuBar",
+            "RobloxMenuBar.app/Contents/MacOS/Other",
+        ] {
+            assert!(!suppress_tray(Path::new(path), None));
+        }
+    }
+
+    #[test]
+    fn hidden_helper_does_not_retry_or_reappear_after_visibility_changes() {
+        let mut item = StatusItem {
+            visible: 1,
+            suppress_tray: true,
+            ..StatusItem::default()
+        };
+        assert!(!creation_due(&mut item, 0.0));
+        take_down(&mut item);
+        assert!(!creation_due(&mut item, 60.0));
+        assert_eq!(item.visible, 1);
+        assert_eq!(item.tray, 0);
+    }
 
     #[test]
     fn a_missing_tray_retries_after_a_delay_or_when_shown_again() {
